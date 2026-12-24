@@ -457,10 +457,24 @@ with tab4:
 
             st.divider()
             st.subheader("📄 Step 6｜确认无误后一键导出 1 页纸 ATS 友好 PDF")
-            p1, p2, p3 = st.columns([1, 2, 1])
+            p1, p2 = st.columns([1, 2])
             cand_name = p1.text_input("你的姓名（仅用于本地 PDF 抬头）", value="")
             cand_contact = p2.text_input("联系方式（电话 | 邮箱 | GitHub 链接）", value="")
-            if p3.button("🚀 导出最终 PDF", type="primary", use_container_width=True):
+
+            photo_bytes = None
+            photo_mime = "image/jpeg"
+            if tres["language"] == "ZH":
+                photo_file = st.file_uploader(
+                    "📷 上传证件照（仅中文简历右上角显示，本地渲染绝不上传云端）",
+                    type=["jpg", "jpeg", "png"],
+                )
+                if photo_file is not None:
+                    photo_bytes = photo_file.getvalue()
+                    photo_mime = photo_file.type or "image/jpeg"
+            else:
+                st.caption("ℹ️ 英文简历遵循海外/外企 ATS 合规标准，已自动关闭证件照显示。")
+
+            if st.button("🚀 导出最终 PDF", type="primary"):
                 pdf_path = out_dir / f"{st.session_state['job_id']}_resume_{tres['language'].lower()}.pdf"
                 with st.spinner("正在剥离内部批注/溯源标签并渲染单栏矢量 PDF..."):
                     pres = export_resume_pdf(
@@ -469,6 +483,8 @@ with tab4:
                         candidate_name=cand_name,
                         contact_line=cand_contact,
                         lang=tres["language"],
+                        photo_bytes=photo_bytes,
+                        photo_mime=photo_mime,
                     )
                 st.session_state["pdf_result"] = pres
                 _upsert_tracker(st.session_state["job_id"], {

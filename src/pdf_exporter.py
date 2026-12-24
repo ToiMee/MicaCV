@@ -7,6 +7,7 @@ MicaCV | Step 6：最终确认版 Markdown -> 1 页纸 ATS 友好 PDF 导出引�
 4. 自动页数巡检：导出后用 pypdf 校验页数，超过 1 页立即温和提示用户精简。
 """
 
+import base64
 import re
 import shutil
 import subprocess
@@ -55,25 +56,47 @@ def render_resume_html(
     candidate_name: str = "",
     contact_line: str = "",
     lang: str = "ZH",
+    photo_bytes: bytes | None = None,
+    photo_mime: str = "image/jpeg",
 ) -> str:
-    """将纯净简历 Markdown 渲染为单栏、A4 一页纸优化、ATS 友好的专业排版 HTML。"""
+    """
+    将纯净简历 Markdown 渲染为单栏、A4 一页纸优化、ATS 友好的专业排版 HTML。
+    跨境规范：
+      - 中文版（ZH）：支持右上角证件照（不额外占用垂直高度）；
+      - 英文版（EN）：强制隐藏照片，遵循海外/外企反歧视与 ATS 规范。
+    """
     body_html = md_lib.markdown(clean_md, extensions=["extra", "sane_lists"])
+    is_zh = lang.upper() == "ZH"
     font_family = (
         "'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', sans-serif"
-        if lang.upper() == "ZH"
+        if is_zh
         else "'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif"
     )
+    use_photo = is_zh and bool(photo_bytes)
+
     header_html = ""
-    if candidate_name.strip() or contact_line.strip():
-        header_html = f"""
-        <header class="resume-header">
-            <h1>{candidate_name.strip()}</h1>
-            <p class="contact">{contact_line.strip()}</p>
-        </header>
-        """
+    if candidate_name.strip() or contact_line.strip() or use_photo:
+        if use_photo:
+            b64 = base64.b64encode(photo_bytes).decode("ascii")
+            header_html = f"""
+            <header class="resume-header with-photo">
+                <div class="header-text">
+                    <h1>{candidate_name.strip()}</h1>
+                    <p class="contact">{contact_line.strip()}</p>
+                </div>
+                <img class="id-photo" src="data:{photo_mime};base64,{b64}" alt="ID Photo" />
+            </header>
+            """
+        else:
+            header_html = f"""
+            <header class="resume-header">
+                <h1>{candidate_name.strip()}</h1>
+                <p class="contact">{contact_line.strip()}</p>
+            </header>
+            """
 
     return f"""<!DOCTYPE html>
-<html lang="{ 'zh-CN' if lang.upper() == 'ZH' else 'en' }">
+<html lang="{ 'zh-CN' if is_zh else 'en' }">
 <head>
 <meta charset="utf-8">
 <style>
@@ -97,6 +120,24 @@ def render_resume_html(
     border-bottom: 1.6pt solid #1f2328;
     padding-bottom: 6pt;
     margin-bottom: 9pt;
+  }}
+  .resume-header.with-photo {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    text-align: left;
+  }}
+  .resume-header .header-text {{
+    flex: 1;
+    padding-right: 12pt;
+  }}
+  .resume-header .id-photo {{
+    width: 24mm;
+    height: 32mm;
+    object-fit: cover;
+    border-radius: 3pt;
+    border: 0.6pt solid #cbd5e1;
+    flex-shrink: 0;
   }}
   .resume-header h1 {{
     font-size: 17pt;
@@ -160,11 +201,20 @@ def export_resume_pdf(
     candidate_name: str = "",
     contact_line: str = "",
     lang: str = "ZH",
+    photo_bytes: bytes | None = None,
+    photo_mime: str = "image/jpeg",
 ) -> dict:
     """将确认后的 Markdown 简历一键渲染为单栏矢量 PDF，并返回页数巡检结果。"""
     browser = _find_headless_browser()
     clean_md = clean_resume_md_for_export(full_md)
-    html_str = render_resume_html(clean_md, candidate_name=candidate_name, contact_line=contact_line, lang=lang)
+    html_str = render_resume_html(
+        clean_md,
+        candidate_name=candidate_name,
+        contact_line=contact_line,
+        lang=lang,
+        photo_bytes=photo_bytes,
+        photo_mime=photo_mime,
+    )
 
     output_pdf_path = Path(output_pdf_path).resolve()
     output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
