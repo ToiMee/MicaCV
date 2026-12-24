@@ -305,7 +305,7 @@ st.markdown(
 def _upsert_tracker(job_id: str, updates: dict):
     TRACKER_CSV.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
-        "job_id", "company", "role", "platform", "source_url", "location",
+        "job_id", "company", "role", "platform", "source_url", "deadline", "location",
         "language", "status", "resume_md_path", "resume_pdf_path",
         "applied_date", "funnel_notes",
     ]
@@ -686,6 +686,7 @@ if st.session_state["view_mode"] == "agent":
                         "role": intel_res["plan"].get("role_title", ""),
                         "platform": st.session_state["platform"],
                         "source_url": st.session_state["source_url"].strip(),
+                        "deadline": intel_res["plan"].get("deadline", "不确定截止日期"),
                         "location": intel_res["plan"].get("location", ""),
                         "language": st.session_state["target_lang"],
                         "status": "已调研(待选经历)",
@@ -717,10 +718,11 @@ if st.session_state["view_mode"] == "agent":
                 f'<div class="node-title">三层情报尽调 · {prof.get("company", "")} {prof.get("role_title", "")}</div>',
                 unsafe_allow_html=True,
             )
+            deadline_str = prof.get("deadline") or "不确定截止日期"
             c_h2.markdown(
-                f'<div style="text-align:right;font-size:12px;color:#52525B;padding-top:6px;line-height:1.7;">'
+                f'<div style="text-align:right;font-size:12px;color:#52525B;padding-top:4px;line-height:1.75;">'
                 f'执行模型 <code>{p_m}</code> → <code>{s_m}</code><br/>'
-                f'职能 <code>{role_zh_cur} ({role_k_cur})</code> · 语境 <code>{prof.get("domain_focus", "-")}</code> · '
+                f'职能 <code>{role_zh_cur} ({role_k_cur})</code> · 截止 <code>{deadline_str}</code> · '
                 f'${ir["routing_stats"]["total_cost_usd"]}'
                 f'</div>',
                 unsafe_allow_html=True,
@@ -1347,9 +1349,11 @@ elif st.session_state["view_mode"] == "tracker":
         df = pd.read_csv(TRACKER_CSV, dtype=str).fillna("")
         if "source_url" not in df.columns:
             df.insert(4, "source_url", "")
+        if "deadline" not in df.columns:
+            df.insert(5, "deadline", "不确定截止日期")
     else:
         df = pd.DataFrame(columns=[
-            "job_id", "company", "role", "platform", "source_url", "location",
+            "job_id", "company", "role", "platform", "source_url", "deadline", "location",
             "language", "status", "resume_md_path", "resume_pdf_path",
             "applied_date", "funnel_notes",
         ])
