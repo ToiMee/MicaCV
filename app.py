@@ -4,6 +4,7 @@ MicaCV | Local-First Progressive AI Job Copilot Canvas
 """
 
 import csv
+import io
 import json
 import re
 import threading
@@ -11,6 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
+from PIL import Image, ImageGrab
 import streamlit as st
 import streamlit.components.v1 as components
 import yaml
@@ -374,10 +376,54 @@ def _upsert_tracker(job_id: str, updates: dict):
         writer.writerows(rows)
 
 
+def _compose_contact_line(data: dict) -> str:
+    """将拆分的电话、邮箱与各类个人链接自动拼成简洁单行简历页眉。"""
+    parts = []
+    for k in ("phone", "email", "github", "linkedin", "portfolio", "social"):
+        val = str(data.get(k) or "").strip()
+        if val:
+            parts.append(val)
+    if parts:
+        return " | ".join(parts)
+    return str(data.get("contact") or "").strip()
+
+
+def _read_clipboard_images() -> list[tuple[bytes, str]]:
+    """读取本机 Windows 剪贴板中的截图或复制的图片文件（无需先存桌面再拖拽）。"""
+    try:
+        cb = ImageGrab.grabclipboard()
+    except Exception:
+        return []
+    out: list[tuple[bytes, str]] = []
+    if isinstance(cb, Image.Image):
+        buf = io.BytesIO()
+        cb.save(buf, format="PNG")
+        out.append((buf.getvalue(), "image/png"))
+    elif isinstance(cb, list):
+        mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+        for item in cb:
+            p = Path(str(item))
+            ext = p.suffix.lower()
+            if p.is_file() and ext in mime_map:
+                out.append((p.read_bytes(), mime_map[ext]))
+    return out
+
+
 def _load_vault_profile(v_dir: Path) -> dict:
-    """从当前本地事实库读取持久化个人基础信息（姓名、联系方式、证件照路径），免去每次重填。"""
+    """从当前本地事实库读取持久化个人基础信息（姓名、分项联系方式/个人链接、证件照），免去每次重填。"""
     p_file = v_dir / "_profile.json"
-    data = {"name": "", "contact": "", "photo_filename": "", "photo_mime": "image/jpeg"}
+    data = {
+        "name": "",
+        "phone": "",
+        "email": "",
+        "github": "",
+        "linkedin": "",
+        "portfolio": "",
+        "social": "",
+        "contact": "",
+        "photo_filename": "",
+        "photo_mime": "image/jpeg",
+    }
     if p_file.exists():
         try:
             saved = json.loads(p_file.read_text(encoding="utf-8"))
@@ -385,6 +431,7 @@ def _load_vault_profile(v_dir: Path) -> dict:
                 data.update(saved)
         except Exception:
             pass
+    data["contact"] = _compose_contact_line(data)
     photo_bytes = None
     if data.get("photo_filename"):
         img_p = v_dir / data["photo_filename"]
@@ -397,7 +444,13 @@ def _load_vault_profile(v_dir: Path) -> dict:
 def _save_vault_profile(
     v_dir: Path,
     name: str,
-    contact: str,
+    phone: str = "",
+    email: str = "",
+    github: str = "",
+    linkedin: str = "",
+    portfolio: str = "",
+    social: str = "",
+    contact: str = "",
     photo_bytes: bytes | None = None,
     photo_mime: str = "image/jpeg",
     clear_photo: bool = False,
@@ -421,10 +474,16 @@ def _save_vault_profile(
 
     payload = {
         "name": name.strip(),
-        "contact": contact.strip(),
+        "phone": phone.strip(),
+        "email": email.strip(),
+        "github": github.strip(),
+        "linkedin": linkedin.strip(),
+        "portfolio": portfolio.strip(),
+        "social": social.strip(),
         "photo_filename": photo_filename,
         "photo_mime": saved_mime,
     }
+    payload["contact"] = _compose_contact_line(payload) or contact.strip()
     (v_dir / "_profile.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -923,6 +982,7 @@ def _init_state():
         "original_resume_text": "",
         "pdf_result": None,
         "last_saved_md_path": "",
+        "pasted_jd_images": [],
         "vault_mode": "我的私人库 (personal)",
         "custom_vault_path": r"D:\obsidian warehouse",
     }
@@ -946,6 +1006,7 @@ def _reset_agent_flow():
             st.session_state[k] = ""
         else:
             st.session_state[k] = None
+    st.session_state["pasted_jd_images"] = []
     st.session_state["refine_done"] = False
     st.session_state["active_resume_ver"] = "V1"
     st.session_state["flow_stage"] = 0
@@ -1139,20 +1200,44 @@ if st.session_state["view_mode"] == "agent":
                 placeholder="https://...",
             )
 
-            with st.expander("网站不让复制？上传 1 张或多张 JD 截图自动识图（Gemini MLLM）", expanded=False):
+            with st.expander("网站不让复制？剪贴板粘贴或上传 JD 截图自动识图（Gemini MLLM）", expanded=bool(st.session_state.get("pasted_jd_images"))):
+                pasted_imgs = st.session_state.get("pasted_jd_images") or []
+                cb1, cb2 = st.columns([2.4, 1.0])
+                if cb1.button("从剪贴板粘贴截图（截完图直接点此，可连贴多张）", type="secondary", width="stretch", key="paste_jd_clip_btn"):
+                    got = _read_clipboard_images()
+                    if got:
+                        st.session_state["pasted_jd_images"] = pasted_imgs + got
+                        st.toast(f"已从剪贴板贴入 {len(got)} 张截图（当前共 {len(pasted_imgs) + len(got)} 张）")
+                        st.rerun()
+                    else:
+                        st.warning("剪贴板里当前没有图片。请先用 Win+Shift+S 或微信/QQ 截图复制到剪贴板，再点此按钮。")
+                if pasted_imgs and cb2.button(f"清空已贴截图（{len(pasted_imgs)}）", width="stretch", key="clear_jd_clip_btn"):
+                    st.session_state["pasted_jd_images"] = []
+                    st.rerun()
+
+                if pasted_imgs:
+                    thumb_cols = st.columns(min(len(pasted_imgs), 4))
+                    for idx_p, (img_b, _) in enumerate(pasted_imgs):
+                        thumb_cols[idx_p % 4].image(img_b, caption=f"剪贴板截图 #{idx_p + 1}", width=150)
+
                 jd_imgs = st.file_uploader(
-                    "支持小红书内推图、BOSS直聘截屏、招聘海报 (PNG / JPG / WEBP，可一次选多张长截图)",
+                    "或拖拽/选择本地截图 (PNG / JPG / WEBP，可一次选多张长截图)",
                     type=["png", "jpg", "jpeg", "webp"],
                     accept_multiple_files=True,
                 )
-                if jd_imgs and st.button("识图提取公司名与 JD 文本", type="secondary"):
+                total_img_payload = list(pasted_imgs) + [(f.getvalue(), f.type or "image/png") for f in (jd_imgs or [])]
+                if total_img_payload and st.button(
+                    f"识图提取公司名与 JD 文本（共 {len(total_img_payload)} 张）",
+                    type="primary",
+                    key="run_jd_ocr_btn",
+                ):
                     with st.spinner("正在调用 Gemini 多模态模型识别截图中的招聘信息..."):
-                        payload = [(f.getvalue(), f.type or "image/png") for f in jd_imgs]
-                        ocr_res = extract_jd_from_images(payload)
+                        ocr_res = extract_jd_from_images(total_img_payload)
                     if ocr_res["company"] and not st.session_state["company_name"].strip():
                         st.session_state["company_name"] = ocr_res["company"]
                     if ocr_res["jd_text"]:
                         st.session_state["jd_text"] = ocr_res["jd_text"]
+                    st.session_state["pasted_jd_images"] = []
                     st.toast(f"识图完成（{ocr_res['model']} · {ocr_res['latency_sec']}s），已回填下方输入框！")
                     st.rerun()
 
@@ -1775,34 +1860,61 @@ elif st.session_state["view_mode"] == "vault":
             st.rerun()
     st.caption("事实库维护好后切回顶部「任务画布」，后续每次投递直接粘贴 JD 即可，无需重复上传。personal/ 隐私目录绝不入库。")
 
-    # 长期个人基础信息卡（姓名 / 联系方式 / 中文证件照 —— 填一次永久自动带入所有简历导出）
+    # 长期个人基础信息卡（分项填写姓名 / 电话 / 邮箱 / GitHub / 领英 / 作品集 / 自媒体链接 + 中文证件照）
     with st.container(border=True):
-        st.markdown("**个人基础资料（长期保存在本地事实库，导出 PDF 自动带出，无需每次重填）**")
-        pc1, pc2, pc3 = st.columns([1.1, 2.0, 1.3])
-        p_name = pc1.text_input("姓名", value=user_profile.get("name", ""), placeholder="如：魏远晨", key="vp_name")
-        p_contact = pc2.text_input(
-            "联系方式",
-            value=user_profile.get("contact", ""),
-            placeholder="电话 | 邮箱 | GitHub / 作品集链接",
-            key="vp_contact",
-        )
-        p_photo = pc3.file_uploader("中文证件照 (JPG/PNG)", type=["jpg", "jpeg", "png"], key="vp_photo")
-        pb1, pb2, pb3 = st.columns([1.2, 1.2, 2.6])
-        if pb1.button("保存个人资料", type="primary", width="stretch"):
+        st.markdown("**个人基础资料（长期保存在本地事实库，导出 PDF 自动拼接成规范页眉，无需每次重填）**")
+        col_fields, col_photo = st.columns([2.4, 1.1], gap="large")
+        with col_fields:
+            r1a, r1b, r1c = st.columns([1.0, 1.15, 1.35])
+            p_name = r1a.text_input("姓名 *", value=user_profile.get("name", ""), placeholder="如：魏远晨", key="vp_name")
+            p_phone = r1b.text_input("电话", value=user_profile.get("phone", ""), placeholder="如：+86 138-xxxx-xxxx", key="vp_phone")
+            p_email = r1c.text_input("邮箱", value=user_profile.get("email", ""), placeholder="如：name@connect.hku.hk", key="vp_email")
+
+            r2a, r2b = st.columns(2)
+            p_github = r2a.text_input("GitHub（选填）", value=user_profile.get("github", ""), placeholder="如：github.com/ToiMee", key="vp_github")
+            p_linkedin = r2b.text_input("领英 LinkedIn（选填）", value=user_profile.get("linkedin", ""), placeholder="如：linkedin.com/in/yourname", key="vp_linkedin")
+
+            r3a, r3b = st.columns(2)
+            p_portfolio = r3a.text_input("作品集链接（选填）", value=user_profile.get("portfolio", ""), placeholder="个人网站 / Behance / Notion 作品集", key="vp_portfolio")
+            p_social = r3b.text_input("自媒体 / 个人主页（选填）", value=user_profile.get("social", ""), placeholder="如：B站 / 小红书 / 公众号主页链接", key="vp_social")
+
+            preview_contact = _compose_contact_line({
+                "phone": p_phone, "email": p_email, "github": p_github,
+                "linkedin": p_linkedin, "portfolio": p_portfolio, "social": p_social,
+                "contact": user_profile.get("contact", ""),
+            })
+            if preview_contact:
+                st.caption(f"简历页眉预览：`{preview_contact}`")
+
+        with col_photo:
+            p_photo = st.file_uploader("中文证件照 (JPG/PNG)", type=["jpg", "jpeg", "png"], key="vp_photo")
+            if user_profile.get("photo_bytes"):
+                st.image(user_profile["photo_bytes"], caption=f"当前证件照（{user_profile.get('photo_filename')}，仅中文 PDF 显示）", width=96)
+                if st.button("清除已存照片", width="stretch", key="clear_vp_photo"):
+                    _save_vault_profile(
+                        vault_dir,
+                        name=p_name, phone=p_phone, email=p_email,
+                        github=p_github, linkedin=p_linkedin,
+                        portfolio=p_portfolio, social=p_social,
+                        clear_photo=True,
+                    )
+                    st.rerun()
+
+        if st.button("保存个人资料", type="primary", key="save_vp_btn"):
             _save_vault_profile(
                 vault_dir,
                 name=p_name,
-                contact=p_contact,
+                phone=p_phone,
+                email=p_email,
+                github=p_github,
+                linkedin=p_linkedin,
+                portfolio=p_portfolio,
+                social=p_social,
                 photo_bytes=p_photo.getvalue() if p_photo else None,
                 photo_mime=(p_photo.type or "image/jpeg") if p_photo else "image/jpeg",
             )
-            st.success("已长期保存至本地事实库！")
+            st.success("个人资料已长期保存至本地事实库！")
             st.rerun()
-        if user_profile.get("photo_bytes") and pb2.button("清除已存照片", width="stretch"):
-            _save_vault_profile(vault_dir, name=p_name, contact=p_contact, clear_photo=True)
-            st.rerun()
-        if user_profile.get("photo_bytes"):
-            pb3.caption(f"当前已存证件照：`{user_profile.get('photo_filename')}`（仅中文 PDF 显示，英文自动隐藏）")
 
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
 
