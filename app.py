@@ -46,8 +46,18 @@ st.set_page_config(
 st.markdown(
     """
 <style>
-  header[data-testid="stHeader"] { background: transparent; height: 2rem; }
-  div[data-testid="stToolbar"], .stDeployButton, #MainMenu, footer { visibility: hidden; }
+  /* 仅隐藏 Deploy 按钮与页脚，严格保留左上角侧边栏展开/收起按钮并美化 */
+  header[data-testid="stHeader"] { background: transparent !important; }
+  .stDeployButton, [data-testid="stAppDeployButton"], #MainMenu, footer { display: none !important; }
+  button[data-testid="stExpandSidebarButton"],
+  div[data-testid="collapsedControl"] button {
+    visibility: visible !important;
+    background-color: #FFFFFF !important;
+    color: #18181B !important;
+    border: 1px solid #DCDCD6 !important;
+    border-radius: 8px !important;
+    box-shadow: 0 1px 3px rgba(24, 24, 27, 0.08) !important;
+  }
 
   .stApp {
     background-color: #F6F6F3;
@@ -58,18 +68,88 @@ st.markdown(
   }
 
   .block-container {
-    padding-top: 1.5rem !important;
+    padding-top: 1.4rem !important;
     padding-bottom: 4rem !important;
     max-width: 1180px;
   }
 
-  /* 侧边栏极简白底 */
+  /* 侧边栏精修：极简工作室质感（柔和暖灰白底 + 精致内边距） */
   section[data-testid="stSidebar"] {
-    background-color: #FFFFFF !important;
-    border-right: 1px solid #E6E6E1;
+    background-color: #FBFBF9 !important;
+    border-right: 1px solid #E7E7E2;
+  }
+  section[data-testid="stSidebar"] > div:first-child {
+    padding-top: 1.2rem;
   }
   section[data-testid="stSidebar"] * {
     color: #27272A;
+  }
+  /* 侧边栏导航按钮改为无边框极简菜单项 */
+  section[data-testid="stSidebar"] .stButton > button[kind="secondary"] {
+    background-color: transparent !important;
+    border: 1px solid transparent !important;
+    color: #52525B !important;
+    text-align: left !important;
+    justify-content: flex-start !important;
+    padding: 0.48rem 0.75rem !important;
+    border-radius: 8px !important;
+    font-size: 13.5px !important;
+    font-weight: 500 !important;
+    box-shadow: none !important;
+  }
+  section[data-testid="stSidebar"] .stButton > button[kind="secondary"]:hover {
+    background-color: #F0F0EC !important;
+    color: #18181B !important;
+  }
+  section[data-testid="stSidebar"] .stButton > button[kind="primary"] {
+    background-color: #18181B !important;
+    border: 1px solid #18181B !important;
+    color: #FFFFFF !important;
+    text-align: left !important;
+    justify-content: flex-start !important;
+    padding: 0.48rem 0.75rem !important;
+    border-radius: 8px !important;
+    font-size: 13.5px !important;
+    font-weight: 500 !important;
+  }
+  .sb-section-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: #8A8A84 !important;
+    text-transform: uppercase;
+    margin: 14px 0 6px 4px;
+  }
+  .sb-inset-card {
+    background: #F3F3EF;
+    border: 1px solid #E6E6E0;
+    border-radius: 10px;
+    padding: 11px 13px;
+    margin-top: 10px;
+    font-size: 12px;
+    line-height: 1.85;
+    color: #52525B !important;
+  }
+  .sb-brand-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+  .sb-version-pill {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #52525B !important;
+    background: #EFEFEA;
+    border: 1px solid #E2E2DC;
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+  .top-mini-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
   }
 
   /* 强制覆盖浏览器深色模式残留：所有输入控件统一纯净白底浅灰边框 */
@@ -331,15 +411,33 @@ def _reset_agent_flow():
 
 _init_state()
 
-# ======================== 侧边栏：高频画布入口 + 低频事实库/漏斗抽屉 ========================
+# ======================== 侧边栏：极简工作室导航（Linear / Notion 质感） ========================
 with st.sidebar:
-    st.markdown('<div class="brand-title">MicaCV</div>', unsafe_allow_html=True)
-    st.markdown('<div class="brand-sub">本地优先 · 零幻觉求职 Agent</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="sb-brand-row">'
+        '<span class="brand-title">MicaCV</span>'
+        '<span class="sb-version-pill">v1.1 · LOCAL</span>'
+        '</div>'
+        '<div class="brand-sub">本地优先 · 零幻觉求职工作台</div>',
+        unsafe_allow_html=True,
+    )
 
+    st.markdown('<div class="sb-section-label">工作区</div>', unsafe_allow_html=True)
+    if st.button(
+        "◦  任务画布（贴 JD 执行）",
+        type="primary" if st.session_state["view_mode"] == "agent" else "secondary",
+        width="stretch",
+    ):
+        st.session_state["view_mode"] = "agent"
+        st.rerun()
+
+    # 先解析事实库路径，方便下方展示准确卡片数
+    st.markdown('<div class="sb-section-label">本地事实库</div>', unsafe_allow_html=True)
     vault_mode = st.selectbox(
         "事实库来源",
-        ["我的私人库 (vault/personal)", "示例演示库 (vault/sample)", "自定义本地目录 (Obsidian)"],
+        ["我的私人库 (personal)", "示例演示库 (sample)", "自定义目录 (Obsidian)"],
         index=0,
+        label_visibility="collapsed",
     )
     if vault_mode.startswith("我的私人库"):
         vault_dir = ROOT_DIR / "vault" / "personal"
@@ -355,22 +453,10 @@ with st.sidebar:
     vault_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     cards = load_vault_cards(vault_dir)
-
-    # 若事实库为空，自动引导到冷启动导入；一旦有卡片，默认直达 Agent 画布！
     tracker_cnt = len(pd.read_csv(TRACKER_CSV)) if TRACKER_CSV.exists() else 0
 
-    st.divider()
-    st.caption("工作区")
     if st.button(
-        "任务画布（贴 JD 自动执行）",
-        type="primary" if st.session_state["view_mode"] == "agent" else "secondary",
-        width="stretch",
-    ):
-        st.session_state["view_mode"] = "agent"
-        st.rerun()
-
-    if st.button(
-        f"事实库管理 · {len(cards)} 张卡片",
+        f"◦  事实库管理（{len(cards)} 张）",
         type="primary" if st.session_state["view_mode"] == "vault" else "secondary",
         width="stretch",
     ):
@@ -378,7 +464,7 @@ with st.sidebar:
         st.rerun()
 
     if st.button(
-        f"投递漏斗表 · {tracker_cnt} 条",
+        f"◦  投递漏斗表（{tracker_cnt} 条）",
         type="primary" if st.session_state["view_mode"] == "tracker" else "secondary",
         width="stretch",
     ):
@@ -386,22 +472,44 @@ with st.sidebar:
         st.rerun()
 
     if st.session_state["view_mode"] == "agent" and st.session_state["flow_stage"] > 0:
-        st.divider()
-        if st.button("+ 新建岗位任务", width="stretch"):
+        st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
+        if st.button("＋  开启新岗位任务", type="secondary", width="stretch"):
             _reset_agent_flow()
             st.rerun()
 
-    st.divider()
     ds_ok = bool(_get_api_key("DEEPSEEK_API_KEY"))
     gem_ok = bool(_get_api_key("GEMINI_API_KEY"))
     st.markdown(
-        f'<div style="font-size:12px;line-height:1.85;color:#52525B;">'
+        f'<div class="sb-inset-card">'
+        f'<div style="font-weight:600;color:#27272A;margin-bottom:3px;">运行环境</div>'
         f'<span class="{"dot-ok" if ds_ok else "dot-off"}">●</span> DeepSeek {"已就绪" if ds_ok else "未配置"}<br/>'
         f'<span class="{"dot-ok" if gem_ok else "dot-off"}">●</span> Gemini {"已就绪" if gem_ok else "未配置"}<br/>'
-        f'<span class="dot-ok">●</span> 隐私隔离：personal/ 不入库'
+        f'<span class="dot-ok">●</span> 隐私隔离：personal/ 仅留本地'
         f'</div>',
         unsafe_allow_html=True,
     )
+
+
+# ======================== 主画布顶部极简切换栏（即使收起侧边栏也能随时切视图） ========================
+tn1, tn2, tn3, tn4 = st.columns([4.2, 1.15, 1.25, 1.25])
+tn1.markdown(
+    f'<div style="font-size:12.5px;color:#71717A;padding-top:6px;">'
+    f'<strong style="color:#18181B;">MicaCV</strong> &nbsp;/&nbsp; '
+    f'{"任务画布" if st.session_state["view_mode"]=="agent" else ("事实库管理" if st.session_state["view_mode"]=="vault" else "投递漏斗")} '
+    f'&nbsp;·&nbsp; 当前库 <code>{vault_dir.name}</code>（{len(cards)} 张）'
+    f'</div>',
+    unsafe_allow_html=True,
+)
+if tn2.button("任务画布", type="primary" if st.session_state["view_mode"] == "agent" else "secondary", key="top_agent", width="stretch"):
+    st.session_state["view_mode"] = "agent"
+    st.rerun()
+if tn3.button(f"事实库 ({len(cards)})", type="primary" if st.session_state["view_mode"] == "vault" else "secondary", key="top_vault", width="stretch"):
+    st.session_state["view_mode"] = "vault"
+    st.rerun()
+if tn4.button(f"漏斗 ({tracker_cnt})", type="primary" if st.session_state["view_mode"] == "tracker" else "secondary", key="top_tracker", width="stretch"):
+    st.session_state["view_mode"] = "tracker"
+    st.rerun()
+st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
 
 
 # ======================== 视图 A：主任务画布（渐进式自主 Agent 流） ========================
