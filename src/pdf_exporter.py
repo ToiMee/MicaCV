@@ -48,7 +48,17 @@ def clean_resume_md_for_export(full_md: str) -> str:
     text = re.sub(r"^\s*#\s*(?:定制简历正文|Tailored Resume)\s*\n+", "", text, flags=re.IGNORECASE)
     # 移除末尾多余分割线
     text = re.sub(r"\n+---\s*$", "", text.strip())
-    return text.strip()
+    # 确保非列表行紧跟 `- ` / `* ` 列表项时自动补一个空行，防止 Python-Markdown 把项目符号压扁成一段文字
+    fixed_lines = []
+    for ln in text.splitlines():
+        is_bullet = bool(re.match(r"^\s*[-*+]\s+", ln))
+        if is_bullet and fixed_lines:
+            prev = fixed_lines[-1]
+            prev_is_bullet = bool(re.match(r"^\s*[-*+]\s+", prev))
+            if prev.strip() and not prev_is_bullet and not prev.lstrip().startswith("#"):
+                fixed_lines.append("")
+        fixed_lines.append(ln)
+    return "\n".join(fixed_lines).strip()
 
 
 def render_resume_html(
