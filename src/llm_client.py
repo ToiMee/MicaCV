@@ -84,6 +84,8 @@ def call_llm(
         api_key=api_key,
         base_url=cfg["base_url"],
         default_headers={"Accept-Encoding": "gzip"},
+        timeout=45.0,
+        max_retries=1,
     )
     target_model = model or cfg["default_model"]
 

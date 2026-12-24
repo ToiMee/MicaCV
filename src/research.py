@@ -78,6 +78,8 @@ def plan_jd_research(jd_text: str, user_focus: str = "", provider: str = "gemini
   "company": "公司名",
   "department": "部门或事业群（没写则填未知）",
   "role_title": "岗位名称",
+  "role_key": "从以下 6 个里选最匹配的一个: ai_pm | data_ds | swe_ai | ba_strategy | operations | general",
+  "domain_focus": "该岗位所属的垂直行业/业务语境，如 游戏/互动娱乐、社会价值/公益科技(SSV)、地理空间、金融科技、美妆快消等",
   "location": "地点（没写则填未知）",
   "language": "ZH 或 EN",
   "core_requirements": ["核心硬要求1", "核心硬要求2", "核心硬要求3"],
