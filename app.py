@@ -4,6 +4,7 @@ MicaCV | Local-First Progressive AI Job Copilot Canvas
 """
 
 import csv
+import re
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
@@ -330,6 +331,14 @@ def _upsert_tracker(job_id: str, updates: dict):
         writer.writerows(rows)
 
 
+def _make_auto_job_id(company: str, role_title: str) -> str:
+    """后台自动按「公司_岗位_日期时分」生成易读且安全的任务编号，避免暴露给用户手填。"""
+    raw = f"{company}_{role_title}".strip("_")
+    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", raw).strip("_")[:28]
+    stamp = datetime.now().strftime("%m%d_%H%M")
+    return f"{safe}_{stamp}" if safe else f"job_{stamp}"
+
+
 def _flow_connector(label: str):
     st.markdown(
         f'<div class="flow-connector">'
@@ -496,17 +505,16 @@ if st.session_state["view_mode"] == "agent":
                 f"已就绪本地事实库（{len(cards)} 张卡片）。点击启动后，Agent 将自动完成「JD 定岗 → 三层情报尽调 → 防误选分层筛选 → 生成缺口采访」，仅在需要你拍板时暂停一次。"
             )
 
-            c1, c2, c3 = st.columns([1.1, 1, 0.8])
-            st.session_state["job_id"] = c1.text_input("任务 ID", value=st.session_state["job_id"])
+            c1, c2 = st.columns([1.4, 1])
             cur_plat = st.session_state["platform"]
             plat_idx = PLATFORM_OPTIONS.index(cur_plat) if cur_plat in PLATFORM_OPTIONS else PLATFORM_OPTIONS.index("其他")
-            picked_plat = c2.selectbox("岗位平台", PLATFORM_OPTIONS, index=plat_idx)
+            picked_plat = c1.selectbox("岗位平台", PLATFORM_OPTIONS, index=plat_idx)
             if picked_plat == "其他":
-                custom_plat = c2.text_input("填写其他渠道名称", value="" if cur_plat in PLATFORM_OPTIONS else cur_plat, placeholder="如：HKU Career / 公众号 / 微信群")
+                custom_plat = c1.text_input("填写其他渠道名称", value="" if cur_plat in PLATFORM_OPTIONS else cur_plat, placeholder="如：HKU Career / 公众号 / 微信群")
                 st.session_state["platform"] = custom_plat.strip() or "其他"
             else:
                 st.session_state["platform"] = picked_plat
-            st.session_state["target_lang"] = c3.selectbox("目标简历语言", ["ZH", "EN"], index=0)
+            st.session_state["target_lang"] = c2.selectbox("目标简历语言", ["ZH", "EN"], index=0)
 
             jd_val = st.text_area(
                 "目标岗位 JD（中 / 英文均可）",
@@ -540,6 +548,10 @@ if st.session_state["view_mode"] == "agent":
                         )
                         st.session_state["intel_result"] = intel_res
                         st.session_state["jd_profile"] = intel_res["plan"]
+                        st.session_state["job_id"] = _make_auto_job_id(
+                            intel_res["plan"].get("company", ""),
+                            intel_res["plan"].get("role_title", ""),
+                        )
                         intel_path = out_dir / f"{st.session_state['job_id']}_intel.md"
                         intel_path.write_text(intel_res["report_md"], encoding="utf-8")
 
