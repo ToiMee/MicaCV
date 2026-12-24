@@ -815,6 +815,25 @@ def _restore_session_snapshot(data: dict):
             st.session_state[k] = data[k]
 
 
+def _fmt_ab_scores(scores: dict | None) -> str:
+    """将 A/B 评审原始字典格式化为简洁中文评分，避免前端露出 Python `{}` 字典字符。"""
+    if not isinstance(scores, dict):
+        return "-"
+    rel = scores.get("relevance", "-")
+    imp = scores.get("impact_clarity", "-")
+    fluff = scores.get("anti_fluff", "-")
+    return f"相关性 {rel} · 清晰度 {imp} · 去水度 {fluff}"
+
+
+def _fmt_blind_mapping(ab: dict | None, orig_label: str = "V1 初稿", tail_label: str = "V2 精修版") -> str:
+    bm = (ab or {}).get("blind_mapping") or {}
+    if not bm:
+        return ""
+    a_lbl = tail_label if bm.get("A") == "tailored" else orig_label
+    b_lbl = tail_label if bm.get("B") == "tailored" else orig_label
+    return f"（盲测对应：A = {a_lbl}，B = {b_lbl}）"
+
+
 def _make_auto_job_id(company: str, role_title: str) -> str:
     """后台自动按「公司_岗位_日期时分」生成易读且安全的任务编号，避免暴露给用户手填。"""
     raw = f"{company}_{role_title}".strip("_")
@@ -982,11 +1001,11 @@ if st.session_state["view_mode"] == "agent":
     if _cur_bg_job and _cur_bg_job.get("status") in ("running", "error"):
         _render_bg_job_panel()
 
-    # 历史任务留档恢复栏（解决 F5 刷新后丢失画布状态的问题，支持随时切回任意历史任务继续编辑）
+    # 历史任务留档恢复栏（支持一键恢复、右侧 × 删除单条留档，以及展开批量清理）
     saved_sessions = _list_session_snapshots(out_dir)
     if saved_sessions:
         with st.container(border=True):
-            sh1, sh2, sh3 = st.columns([3.2, 1.0, 1.0])
+            sh1, sh2, sh_del, sh3 = st.columns([3.0, 0.9, 0.42, 0.95])
             sess_labels = [s["label"] for s in saved_sessions]
             cur_idx = next(
                 (i for i, s in enumerate(saved_sessions) if s["job_id"] == st.session_state.get("job_id")),
@@ -998,16 +1017,35 @@ if st.session_state["view_mode"] == "agent":
                 index=cur_idx,
                 key="history_session_picker",
             )
+            picked_item = saved_sessions[sess_labels.index(picked_label)]
             sh2.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-            if sh2.button("恢复此留档", width="stretch"):
-                target = saved_sessions[sess_labels.index(picked_label)]
-                _restore_session_snapshot(target["data"])
-                st.toast(f"已恢复历史留档：{target['label']}")
+            if sh2.button("恢复留档", width="stretch", key="restore_sess_btn"):
+                _restore_session_snapshot(picked_item["data"])
+                st.toast(f"已恢复历史留档：{picked_item['label']}")
+                st.rerun()
+            sh_del.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            if sh_del.button("×", width="stretch", key="del_picked_sess_btn", help="删除当前选中的历史留档"):
+                Path(picked_item["path"]).unlink(missing_ok=True)
+                st.toast(f"已删除留档：{picked_item['label']}")
                 st.rerun()
             sh3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
             if sh3.button("＋ 新建任务", width="stretch", key="new_task_top_bar"):
                 _reset_agent_flow()
                 st.rerun()
+
+            if len(saved_sessions) > 1:
+                with st.expander(f"展开管理全部留档（共 {len(saved_sessions)} 条，点击右侧 × 快速清理）", expanded=False):
+                    for s_item in saved_sessions:
+                        rc_txt, rc_open, rc_x = st.columns([4.2, 0.85, 0.4])
+                        rc_txt.markdown(f"<div style='padding-top:6px;font-size:13px;'>{s_item['label']}</div>", unsafe_allow_html=True)
+                        if rc_open.button("恢复", key=f"open_sess_{s_item['job_id']}", width="stretch"):
+                            _restore_session_snapshot(s_item["data"])
+                            st.toast(f"已恢复：{s_item['label']}")
+                            st.rerun()
+                        if rc_x.button("×", key=f"del_sess_{s_item['job_id']}", help="删除此条留档", width="stretch"):
+                            Path(s_item["path"]).unlink(missing_ok=True)
+                            st.toast(f"已删除：{s_item['label']}")
+                            st.rerun()
         st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
 
     # 顶部动态进度轨：严格只呈现「已发生 + 当前所在」节点，绝不剧透未开始步骤！
@@ -1455,8 +1493,12 @@ if st.session_state["view_mode"] == "agent":
                             if st.session_state["ab_result"]:
                                 ab = st.session_state["ab_result"]
                                 st.divider()
-                                st.markdown(f"**匿名 A/B 盲测胜方：`{ab['winner'].upper()}`**")
-                                st.caption(f"原版 {ab['scores_original']} vs 定制版 {ab['scores_tailored']}")
+                                winner_lbl = {"tailored": "定制版胜出", "original": "原版胜出", "tie": "持平"}.get(ab["winner"], ab["winner"])
+                                st.markdown(f"**匿名 A/B 盲测：{winner_lbl}**")
+                                st.caption(
+                                    f"原版（{_fmt_ab_scores(ab.get('scores_original'))}） vs "
+                                    f"定制版（{_fmt_ab_scores(ab.get('scores_tailored'))}）"
+                                )
                     with t_notes:
                         _, notes_only = _split_resume_and_advisor_notes(st.session_state["edited_resume_md"])
                         st.markdown(notes_only or "暂无批注。")
@@ -1535,11 +1577,14 @@ if st.session_state["view_mode"] == "agent":
                         if rm["audit"]["zero_hallucination_pass"]
                         else f"拦截 {rm['audit']['hallucination_count']} 处"
                     )
+                    v1_sc = _fmt_ab_scores(rm["ab"].get("scores_original"))
+                    v2_sc = _fmt_ab_scores(rm["ab"].get("scores_tailored"))
+                    blind_note = _fmt_blind_mapping(rm["ab"], "V1 初稿", "V2 精修版")
                     st.markdown(
                         f'<div class="status-bar {cls_bar}">'
                         f'<strong>V1 vs V2 验收结果：{verdict_zh}</strong> · 反幻觉：<strong>{audit_str}</strong><br/>'
-                        f'评分：V1 {rm["ab"]["scores_original"]} vs V2 {rm["ab"]["scores_tailored"]}<br/>'
-                        f'<span style="font-size:12px;">{rm["ab"]["decisive_reason"]}</span>'
+                        f'评分对比：V1（{v1_sc}） vs V2（{v2_sc}）<br/>'
+                        f'<span style="font-size:12px;">{rm["ab"]["decisive_reason"]}{blind_note}</span>'
                         f'</div>',
                         unsafe_allow_html=True,
                     )
