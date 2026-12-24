@@ -1017,11 +1017,16 @@ if st.session_state["view_mode"] == "agent":
                                 else ("V1 初稿更佳（建议下方一键回滚）" if reg_winner == "original" else "V1 / V2 持平")
                             )
                             cls_bar = "status-pass" if (rm["audit"]["zero_hallucination_pass"] and reg_winner != "original") else "status-warn"
+                            audit_str = (
+                                "PASS (0违规)"
+                                if rm["audit"]["zero_hallucination_pass"]
+                                else f"拦截 {rm['audit']['hallucination_count']} 处"
+                            )
                             st.markdown(
                                 f'<div class="status-bar {cls_bar}">'
                                 f'<strong>已完成 1 轮有界精修（硬上限已终止，防无限循环）</strong><br/>'
                                 f'精修模型 <code>{rm["model"]}</code> · 验收裁判 <code>{rm["judge_model"]}</code> · '
-                                f'反幻觉：<strong>{"PASS (0违规)" if rm["audit"]["zero_hallucination_pass"] else f"拦截 {rm[\"audit\"][\"hallucination_count\"]} 处"}</strong><br/>'
+                                f'反幻觉：<strong>{audit_str}</strong><br/>'
                                 f'防退化盲测验收：<strong>{verdict_zh}</strong>（V1 {rm["ab"]["scores_original"]} vs V2 {rm["ab"]["scores_tailored"]}）<br/>'
                                 f'<span style="font-size:12px;">{rm["ab"]["decisive_reason"]}</span>'
                                 f'</div>',
