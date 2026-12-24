@@ -1,0 +1,13 @@
+# Secrets & environment variables
+.env
+
+# Personal private resume / vault data (keep real personal info local & private!)
+vault/personal/
+outputs/personal/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
