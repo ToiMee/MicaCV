@@ -1,0 +1,15 @@
+services:
+  micacv:
+    build: .
+    container_name: micacv-workbench
+    ports:
+      - "8501:8501"
+    # API Key 仅通过运行时环境变量注入，绝不写死进镜像层
+    env_file:
+      - .env
+    # 本地数据持久化挂载：隐私事实库、导出简历与投递漏斗表始终留在宿主机本地
+    volumes:
+      - ./vault:/app/vault
+      - ./outputs:/app/outputs
+      - ./tracker:/app/tracker
+    restart: unless-stopped

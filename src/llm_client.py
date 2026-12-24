@@ -70,47 +70,68 @@ def call_llm(
     provider: str = "deepseek",
     model: str | None = None,
     temperature: float = 0.2,
+    allow_fallback: bool = True,
 ) -> dict:
-    """调用指定大模型，并返回生成文本 + Token/成本/耗时指标。"""
+    """
+    调用指定大模型，并返回生成文本 + Token/成本/耗时指标。
+    内置多厂商容灾降级：若主模型遭遇 429 限流 / 503 过载 / 超时，自动无缝切换备用厂商并透明标记。
+    """
     if provider not in MODEL_CONFIGS:
         raise ValueError(f"不支持的 provider: {provider}，可选: {list(MODEL_CONFIGS.keys())}")
 
-    cfg = MODEL_CONFIGS[provider]
-    api_key = _get_api_key(cfg["env_key"])
-    if not api_key:
-        raise RuntimeError(f"未检测到 {cfg['env_key']}，请先配置系统环境变量或在 .env 中填入 Key！")
+    fallback_chain = [provider]
+    if allow_fallback:
+        if provider.startswith("gemini") and _get_api_key("DEEPSEEK_API_KEY"):
+            fallback_chain.append("deepseek")
+        elif provider.startswith("deepseek") and _get_api_key("GEMINI_API_KEY"):
+            fallback_chain.append("gemini")
 
-    client = OpenAI(
-        api_key=api_key,
-        base_url=cfg["base_url"],
-        default_headers={"Accept-Encoding": "gzip"},
-        timeout=45.0,
-        max_retries=1,
-    )
-    target_model = model or cfg["default_model"]
+    last_err = None
+    for attempt_idx, cur_provider in enumerate(fallback_chain):
+        cfg = MODEL_CONFIGS[cur_provider]
+        api_key = _get_api_key(cfg["env_key"])
+        if not api_key:
+            last_err = RuntimeError(f"未检测到 {cfg['env_key']}，请先配置系统环境变量或在 .env 中填入 Key！")
+            continue
 
-    t0 = time.time()
-    resp = client.chat.completions.create(
-        model=target_model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ],
-        temperature=temperature,
-    )
-    latency = round(time.time() - t0, 2)
+        client = OpenAI(
+            api_key=api_key,
+            base_url=cfg["base_url"],
+            default_headers={"Accept-Encoding": "gzip"},
+            timeout=35.0,
+            max_retries=1,
+        )
+        target_model = model if (attempt_idx == 0 and model) else cfg["default_model"]
 
-    usage = resp.usage
-    in_price, out_price = cfg["pricing_per_1m"]
-    cost_usd = (usage.prompt_tokens * in_price + usage.completion_tokens * out_price) / 1_000_000
+        try:
+            t0 = time.time()
+            resp = client.chat.completions.create(
+                model=target_model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=temperature,
+            )
+            latency = round(time.time() - t0, 2)
 
-    return {
-        "provider": provider,
-        "model": target_model,
-        "text": resp.choices[0].message.content,
-        "prompt_tokens": usage.prompt_tokens,
-        "completion_tokens": usage.completion_tokens,
-        "total_tokens": usage.total_tokens,
-        "cost_usd": round(cost_usd, 6),
-        "latency_sec": latency,
-    }
+            usage = resp.usage
+            in_price, out_price = cfg["pricing_per_1m"]
+            cost_usd = (usage.prompt_tokens * in_price + usage.completion_tokens * out_price) / 1_000_000
+
+            return {
+                "provider": cur_provider,
+                "model": target_model,
+                "fallback_used": attempt_idx > 0,
+                "text": resp.choices[0].message.content,
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+                "cost_usd": round(cost_usd, 6),
+                "latency_sec": latency,
+            }
+        except Exception as e:
+            last_err = e
+            time.sleep(1.5)
+
+    raise last_err
