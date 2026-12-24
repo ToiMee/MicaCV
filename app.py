@@ -31,6 +31,10 @@ STATUS_OPTIONS = [
     "简历待确认(MD就绪)", "待投递(PDF就绪)", "已投递",
     "已读不回", "约面", "Offer", "已结束",
 ]
+PLATFORM_OPTIONS = [
+    "BOSS直聘", "实习僧", "LinkedIn", "JobsDB", "牛客",
+    "小红书直推", "公司官网", "内推/邮箱", "Indeed", "猎聘/脉脉", "其他",
+]
 
 st.set_page_config(
     page_title="MicaCV — 求职 Agent 画布",
@@ -452,11 +456,14 @@ if st.session_state["view_mode"] == "agent":
 
             c1, c2, c3 = st.columns([1.1, 1, 0.8])
             st.session_state["job_id"] = c1.text_input("任务 ID", value=st.session_state["job_id"])
-            st.session_state["platform"] = c2.selectbox(
-                "岗位平台",
-                ["BOSS直聘", "实习僧", "LinkedIn", "JobsDB", "小红书直推", "公司官网"],
-                index=["BOSS直聘", "实习僧", "LinkedIn", "JobsDB", "小红书直推", "公司官网"].index(st.session_state["platform"]),
-            )
+            cur_plat = st.session_state["platform"]
+            plat_idx = PLATFORM_OPTIONS.index(cur_plat) if cur_plat in PLATFORM_OPTIONS else PLATFORM_OPTIONS.index("其他")
+            picked_plat = c2.selectbox("岗位平台", PLATFORM_OPTIONS, index=plat_idx)
+            if picked_plat == "其他":
+                custom_plat = c2.text_input("填写其他渠道名称", value="" if cur_plat in PLATFORM_OPTIONS else cur_plat, placeholder="如：HKU Career / 公众号 / 微信群")
+                st.session_state["platform"] = custom_plat.strip() or "其他"
+            else:
+                st.session_state["platform"] = picked_plat
             st.session_state["target_lang"] = c3.selectbox("目标简历语言", ["ZH", "EN"], index=0)
 
             jd_val = st.text_area(
