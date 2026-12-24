@@ -4,6 +4,7 @@ MicaCV | Local-First Progressive AI Job Copilot Canvas
 """
 
 import csv
+import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -334,6 +335,60 @@ def _upsert_tracker(job_id: str, updates: dict):
         writer.writerows(rows)
 
 
+def _load_vault_profile(v_dir: Path) -> dict:
+    """从当前本地事实库读取持久化个人基础信息（姓名、联系方式、证件照路径），免去每次重填。"""
+    p_file = v_dir / "_profile.json"
+    data = {"name": "", "contact": "", "photo_filename": "", "photo_mime": "image/jpeg"}
+    if p_file.exists():
+        try:
+            saved = json.loads(p_file.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                data.update(saved)
+        except Exception:
+            pass
+    photo_bytes = None
+    if data.get("photo_filename"):
+        img_p = v_dir / data["photo_filename"]
+        if img_p.exists():
+            photo_bytes = img_p.read_bytes()
+    data["photo_bytes"] = photo_bytes
+    return data
+
+
+def _save_vault_profile(
+    v_dir: Path,
+    name: str,
+    contact: str,
+    photo_bytes: bytes | None = None,
+    photo_mime: str = "image/jpeg",
+    clear_photo: bool = False,
+):
+    """将个人基础信息与中文证件照持久化保存在本地事实库目录（personal/ 已被 git 忽略）。"""
+    v_dir.mkdir(parents=True, exist_ok=True)
+    cur = _load_vault_profile(v_dir)
+    photo_filename = cur.get("photo_filename", "")
+    saved_mime = cur.get("photo_mime", "image/jpeg")
+
+    if clear_photo and photo_filename:
+        (v_dir / photo_filename).unlink(missing_ok=True)
+        photo_filename = ""
+    elif photo_bytes:
+        if photo_filename:
+            (v_dir / photo_filename).unlink(missing_ok=True)
+        ext = "png" if "png" in (photo_mime or "").lower() else "jpg"
+        photo_filename = f"_photo.{ext}"
+        saved_mime = photo_mime or "image/jpeg"
+        (v_dir / photo_filename).write_bytes(photo_bytes)
+
+    payload = {
+        "name": name.strip(),
+        "contact": contact.strip(),
+        "photo_filename": photo_filename,
+        "photo_mime": saved_mime,
+    }
+    (v_dir / "_profile.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def _make_auto_job_id(company: str, role_title: str) -> str:
     """后台自动按「公司_岗位_日期时分」生成易读且安全的任务编号，避免暴露给用户手填。"""
     raw = f"{company}_{role_title}".strip("_")
@@ -372,17 +427,16 @@ def _init_state():
         "jd_profile": {},
         "intel_result": None,
         "selection_result": None,
+        "selection_model": "",
         "selected_ids": [],
         "gap_questions": [],
+        "gap_model": "",
         "tailor_result": None,
         "edited_resume_md": "",
         "critique_result": None,
         "ab_result": None,
         "original_resume_text": "",
         "pdf_result": None,
-        "cand_name": "",
-        "cand_contact": "",
-        "gen_model": "deepseek",
         "vault_mode": "我的私人库 (personal)",
         "custom_vault_path": r"D:\obsidian warehouse",
     }
@@ -394,11 +448,11 @@ def _init_state():
 def _reset_agent_flow():
     for k in [
         "company_name", "source_url", "jd_text", "user_focus", "jd_profile", "intel_result",
-        "selection_result", "selected_ids", "gap_questions",
+        "selection_result", "selection_model", "selected_ids", "gap_questions", "gap_model",
         "tailor_result", "edited_resume_md", "critique_result",
         "ab_result", "pdf_result",
     ]:
-        st.session_state[k] = [] if k in {"selected_ids", "gap_questions"} else ("" if k in {"company_name", "source_url", "jd_text", "user_focus", "edited_resume_md"} else ({} if k == "jd_profile" else None))
+        st.session_state[k] = [] if k in {"selected_ids", "gap_questions"} else ("" if k in {"company_name", "source_url", "jd_text", "user_focus", "edited_resume_md", "selection_model", "gap_model"} else ({} if k == "jd_profile" else None))
     st.session_state["flow_stage"] = 0
     st.session_state["job_id"] = f"job_{datetime.now().strftime('%m%d_%H%M')}"
 
@@ -420,6 +474,7 @@ else:
 vault_dir.mkdir(parents=True, exist_ok=True)
 out_dir.mkdir(parents=True, exist_ok=True)
 cards = load_vault_cards(vault_dir)
+user_profile = _load_vault_profile(vault_dir)
 tracker_cnt = len(pd.read_csv(TRACKER_CSV)) if TRACKER_CSV.exists() else 0
 ds_ok = bool(_get_api_key("DEEPSEEK_API_KEY"))
 gem_ok = bool(_get_api_key("GEMINI_API_KEY"))
@@ -592,7 +647,7 @@ if st.session_state["view_mode"] == "agent":
                     intel_path.write_text(intel_res["report_md"], encoding="utf-8")
 
                     st.write(f"02 · 自动定岗完成（`{intel_res['plan'].get('role_key')}` × `{intel_res['plan'].get('domain_focus')}`），正在对 {len(cards)} 张本地卡片做防误选分层评分...")
-                    sel_res, _ = score_and_tier_experiences(
+                    sel_res, sel_stats = score_and_tier_experiences(
                         cards=cards,
                         jd_text=jd_with_company,
                         intel_summary=intel_res["report_md"],
@@ -600,6 +655,7 @@ if st.session_state["view_mode"] == "agent":
                         provider="gemini-lite",
                     )
                     st.session_state["selection_result"] = sel_res
+                    st.session_state["selection_model"] = sel_stats["model"] + (" (容灾)" if sel_stats.get("fallback_used") else "")
                     st.session_state["selected_ids"] = [c["id"] for c in sel_res["candidates"] if c["selected"]]
 
                     st.write("03 · 正在对照三支柱 Profile 识别事实缺口，生成针对性采访问题...")
@@ -607,7 +663,7 @@ if st.session_state["view_mode"] == "agent":
                     init_cards = [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap]
                     if not init_cards:
                         init_cards = [c for c in cards if c["meta"].get("category") != "education"][:2]
-                    qs, _ = generate_gap_questions(
+                    qs, gap_stats = generate_gap_questions(
                         selected_cards=init_cards,
                         jd_text=jd_with_company,
                         jd_profile=intel_res["plan"],
@@ -615,6 +671,7 @@ if st.session_state["view_mode"] == "agent":
                         provider="deepseek",
                     )
                     st.session_state["gap_questions"] = qs
+                    st.session_state["gap_model"] = gap_stats["model"] + (" (容灾)" if gap_stats.get("fallback_used") else "")
 
                     _upsert_tracker(st.session_state["job_id"], {
                         "company": comp_name,
@@ -636,16 +693,19 @@ if st.session_state["view_mode"] == "agent":
         ir = st.session_state["intel_result"]
         prof = st.session_state["jd_profile"] or {}
 
-        # 已完成节点 01：完成态默认清爽折叠（Stage 2 时更紧凑，随时点开回溯）
+        # 已完成节点 01：明确展示执行模型（规划 + 综合）与成本
+        p_m = ir["routing_stats"]["planner"]["model"]
+        s_m = ir["routing_stats"]["synthesizer"]["model"]
         with st.container(border=True):
-            c_h1, c_h2 = st.columns([3, 1.5])
+            c_h1, c_h2 = st.columns([2.6, 2.2])
             c_h1.markdown(
                 f'<div class="node-kicker">NODE 01 · COMPLETED</div>'
                 f'<div class="node-title">三层情报尽调 · {prof.get("company", "")} {prof.get("role_title", "")}</div>',
                 unsafe_allow_html=True,
             )
             c_h2.markdown(
-                f'<div style="text-align:right;font-size:12px;color:#52525B;padding-top:8px;">'
+                f'<div style="text-align:right;font-size:12px;color:#52525B;padding-top:6px;line-height:1.7;">'
+                f'执行模型 <code>{p_m}</code> → <code>{s_m}</code><br/>'
                 f'职能 <code>{prof.get("role_key", "general")}</code> · 语境 <code>{prof.get("domain_focus", "-")}</code> · '
                 f'${ir["routing_stats"]["total_cost_usd"]}'
                 f'</div>',
@@ -659,17 +719,28 @@ if st.session_state["view_mode"] == "agent":
         # 节点 02：Stage 1 时作为当前核心暂停交互点展开；Stage 2 跑完后自动收为可回溯折叠块
         if stage == 1:
             with st.container(border=True):
-                st.markdown('<div class="node-kicker">NODE 02 · HUMAN CHECKPOINT（唯一暂停确认点）</div>', unsafe_allow_html=True)
-                st.markdown('<div class="node-title">确认入选经历与真实补充，交还 Agent 完成后续全流程</div>', unsafe_allow_html=True)
-                st.caption("确认后，Agent 将自动执行：回写本地事实库 → 双轴范式零幻觉定制 → 确定性反幻觉核验 → 跨模型毒舌评审 → 生成 A4 预览。")
+                n2_l, n2_r = st.columns([2.8, 1.8])
+                n2_l.markdown(
+                    '<div class="node-kicker">NODE 02 · HUMAN CHECKPOINT（唯一暂停确认点）</div>'
+                    '<div class="node-title">确认入选经历与真实补充，交还 Agent 完成后续全流程</div>',
+                    unsafe_allow_html=True,
+                )
+                n2_r.markdown(
+                    f'<div style="text-align:right;font-size:12px;color:#52525B;padding-top:8px;">'
+                    f'选品 <code>{st.session_state.get("selection_model") or "gemini-lite"}</code> · '
+                    f'采访 <code>{st.session_state.get("gap_model") or "deepseek-chat"}</code>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+                st.caption("已按相关性默认勾选前 6 条经历（可自由增删），确认后 Agent 将自动完成：回写事实库 → 零幻觉定制 → 反幻觉核验 → 跨模型毒舌评审 → A4 预览。")
 
-                col_sel, col_gap = st.columns([1.25, 1], gap="large")
+                col_sel, col_gap = st.columns([1.28, 1], gap="large")
                 with col_sel:
-                    st.markdown("**1. 经历分层建议**（默认软上限各 ≤4 段，最终决定权归你）")
+                    st.markdown("**1. 经历分层建议**（默认勾选前 6 条，最终决定权归你）")
                     sel = st.session_state["selection_result"]
                     new_selected = []
                     for item in sel["candidates"]:
-                        c_chk, c_body, c_btn = st.columns([0.35, 3.7, 1.05])
+                        c_chk, c_body, c_btn = st.columns([0.32, 3.85, 0.78])
                         checked = c_chk.checkbox(
                             "选",
                             value=(item["id"] in st.session_state["selected_ids"]),
@@ -691,7 +762,7 @@ if st.session_state["view_mode"] == "agent":
                             f"<span style='color:#52525B;font-size:12.5px;'>{item['reason']}</span>",
                             unsafe_allow_html=True,
                         )
-                        if c_btn.button("此类岗跳过", key=f"skip_{item['id']}", width="stretch"):
+                        if c_btn.button("跳过", key=f"skip_{item['id']}", help="记住此类岗位以后自动跳过此经历", width="stretch"):
                             tag = prof.get("role_title") or "目标岗位"
                             nf = list(item["meta"].get("not_for") or [])
                             if tag not in nf:
@@ -701,7 +772,7 @@ if st.session_state["view_mode"] == "agent":
                         st.markdown("<hr style='margin:7px 0;border:none;border-top:1px solid #F1F1EE;'/>", unsafe_allow_html=True)
 
                     st.session_state["selected_ids"] = new_selected
-                    if len(new_selected) > 4:
+                    if len(new_selected) > 6:
                         st.caption(f"温和提示：当前勾选 {len(new_selected)} 段经历，导出时请注意一页纸篇幅。")
 
                 with col_gap:
@@ -719,34 +790,33 @@ if st.session_state["view_mode"] == "agent":
                         })
 
                 st.divider()
-                p_c1, p_c2, p_c3, p_c4 = st.columns([1, 1.3, 1, 1.5])
+                p_c1, p_c2, p_c3 = st.columns([1.1, 1.5, 1.6])
                 role_keys = list(ROLE_RUBRICS.keys())
                 d_idx = role_keys.index(prof["role_key"]) if prof.get("role_key") in role_keys else 0
-                role_key = p_c1.selectbox("职能骨架", role_keys, index=d_idx)
-                domain_focus = p_c2.text_input("垂直行业语境", value=prof.get("domain_focus", ""))
+                role_key = p_c1.selectbox("职能骨架（已自动识别）", role_keys, index=d_idx)
+                domain_focus = p_c2.text_input("垂直行业语境（可微调）", value=prof.get("domain_focus", ""))
                 lang = st.session_state["target_lang"]
-                gen_model = p_c3.selectbox("重构模型", ["deepseek", "deepseek-reasoner", "gemini"], index=0 if lang == "ZH" else 2)
-                st.session_state["gen_model"] = gen_model
+                # 自动路由分工：中文重构用 DeepSeek，英文重构用 Gemini，裁判自动切换异构模型，用户零心智负担
+                auto_gen_provider = "deepseek" if lang == "ZH" else "gemini"
+                auto_judge_provider = "gemini" if auto_gen_provider == "deepseek" else "deepseek"
 
-                p_c4.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                if p_c4.button("确认并让 Agent 自动完成后续流程 →", type="primary", width="stretch"):
+                p_c3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                if p_c3.button("确认并让 Agent 自动完成后续流程 →", type="primary", width="stretch"):
                     if not st.session_state["selected_ids"]:
                         st.warning("请至少勾选 1 段经历再继续。")
                     else:
                         with st.status("Agent 正在自动执行后半段全流程...", expanded=True) as status:
-                            # 1. 回写采访补充
                             updated = apply_gap_answers_to_vault(answers_payload, cards, vault_dir)
                             if updated:
                                 st.write(f"已将真实补充自动回写进 {len(updated)} 张本地事实库卡片。")
 
-                            # 2. 重新读取最新事实库并运行 Step 4 零幻觉定制
                             fresh_cards = load_vault_cards(vault_dir)
                             cmap = {c["meta"]["id"]: c for c in fresh_cards}
                             edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
                             domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
                             chosen = [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap] + domain_cards
 
-                            st.write(f"03 · 正在用 `{gen_model}` 生成 {lang} 三支柱 Profile 与零幻觉 Markdown 简历，并执行确定性反幻觉 Diff 校验...")
+                            st.write(f"03 · 正在按自动路由生成 {lang} 三支柱 Profile 与零幻觉 Markdown 简历，并执行确定性反幻觉 Diff 校验...")
                             tres = tailor_resume_md(
                                 selected_cards=chosen,
                                 education_cards=edu_cards,
@@ -755,25 +825,23 @@ if st.session_state["view_mode"] == "agent":
                                 role_key=role_key,
                                 domain_focus=domain_focus,
                                 language=lang,
-                                provider=gen_model,
+                                provider=auto_gen_provider,
                             )
                             st.session_state["tailor_result"] = tres
                             st.session_state["edited_resume_md"] = tres["full_md"]
                             md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
                             md_path.write_text(tres["full_md"], encoding="utf-8")
 
-                            # 3. 自动切换异构模型执行 Step 5 毒舌初诊 + A/B 盲测
-                            judge_model = "gemini" if gen_model.startswith("deepseek") else "deepseek"
-                            st.write(f"04 · 正在切换异构裁判模型 `{judge_model}` 执行 15 秒 HR 速扫与 Mentor 3 追问预测...")
+                            st.write("04 · 正在切换异构裁判模型执行 15 秒 HR 速扫与 Mentor 3 追问预测...")
                             clean_body = clean_resume_md_for_export(tres["full_md"])
-                            cres = critique_resume(clean_body, st.session_state["jd_text"], judge_provider=judge_model)
+                            cres = critique_resume(clean_body, st.session_state["jd_text"], judge_provider=auto_judge_provider)
                             st.session_state["critique_result"] = cres
                             if st.session_state["original_resume_text"].strip():
                                 ab = pairwise_ab_eval(
                                     st.session_state["original_resume_text"],
                                     clean_body,
                                     st.session_state["jd_text"],
-                                    judge_provider=judge_model,
+                                    judge_provider=auto_judge_provider,
                                 )
                                 st.session_state["ab_result"] = ab
 
@@ -790,12 +858,14 @@ if st.session_state["view_mode"] == "agent":
                         st.session_state["flow_stage"] = 2
                         st.rerun()
         else:
-            # Stage == 2：节点 02 收纳为可回溯历史块，支持点击回到节点 02 重选
+            # Stage == 2：节点 02 收纳为可回溯历史块，明确标出选品与采访执行模型
             with st.container(border=True):
-                r1, r2 = st.columns([4, 1.2])
+                r1, r2 = st.columns([3.8, 1.4])
                 r1.markdown(
                     f'<div class="node-kicker">NODE 02 · COMPLETED</div>'
-                    f'<div class="node-title">选品与事实补充 · 已入选 {len(st.session_state["selected_ids"])} 段核心经历</div>',
+                    f'<div class="node-title">选品与事实补充 · 已入选 {len(st.session_state["selected_ids"])} 段经历</div>'
+                    f'<div style="font-size:12px;color:#52525B;">选品模型 <code>{st.session_state.get("selection_model") or "gemini-lite"}</code> · '
+                    f'采访模型 <code>{st.session_state.get("gap_model") or "deepseek-chat"}</code></div>',
                     unsafe_allow_html=True,
                 )
                 if r2.button("返回重选经历", width="stretch"):
@@ -810,14 +880,31 @@ if st.session_state["view_mode"] == "agent":
 
         _flow_connector("已自动完成零幻觉重构、Diff 校验与跨模型毒舌评审")
 
-        # 节点 03 & 04：定制终审与跨模型评审
+        # 节点 03 & 04：定制终审与跨模型评审（明确展示生成模型 + 裁判模型）
+        gen_m_name = tres["stats"]["model"] + (" (容灾)" if tres["stats"].get("fallback_used") else "")
+        judge_m_name = (
+            st.session_state["critique_result"]["stats"]["model"]
+            + (" (容灾)" if st.session_state["critique_result"]["stats"].get("fallback_used") else "")
+            if st.session_state["critique_result"]
+            else "-"
+        )
         with st.container(border=True):
-            st.markdown('<div class="node-kicker">NODE 03 & 04 · COMPLETED · REVIEW & REFINE</div>', unsafe_allow_html=True)
-            st.markdown('<div class="node-title">零幻觉 Markdown 终审与跨模型独立诊断</div>', unsafe_allow_html=True)
+            n3_l, n3_r = st.columns([2.6, 2.2])
+            n3_l.markdown(
+                '<div class="node-kicker">NODE 03 & 04 · COMPLETED · REVIEW & REFINE</div>'
+                '<div class="node-title">零幻觉 Markdown 终审与跨模型独立诊断</div>',
+                unsafe_allow_html=True,
+            )
+            n3_r.markdown(
+                f'<div style="text-align:right;font-size:12px;color:#52525B;padding-top:8px;">'
+                f'重构模型 <code>{gen_m_name}</code> · 独立裁判 <code>{judge_m_name}</code>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
 
             if audit["zero_hallucination_pass"]:
                 st.markdown(
-                    f'<div class="status-bar status-pass"><strong>确定性反幻觉校验通过</strong> · 0 脑补数字 · 0 虚构硬技能 · 模型 {tres["stats"]["model"]} (${tres["stats"]["cost_usd"]})</div>',
+                    f'<div class="status-bar status-pass"><strong>确定性反幻觉校验通过</strong> · 0 脑补数字 · 0 虚构硬技能 · 重构成本 ${tres["stats"]["cost_usd"]}</div>',
                     unsafe_allow_html=True,
                 )
             else:
@@ -866,37 +953,64 @@ if st.session_state["view_mode"] == "agent":
 
         _flow_connector("确认 Markdown 无误后，实时预览并导出 1 页纸 PDF")
 
-        # 节点 05：实时 A4 纸张预览与最终导出 PDF
+        # 节点 05：实时 A4 纸张预览与最终导出 PDF（自动读取事实库长期保存的姓名、联系方式与证件照）
         with st.container(border=True):
             st.markdown('<div class="node-kicker">NODE 05 · FINAL EXPORT</div>', unsafe_allow_html=True)
             st.markdown(f'<div class="node-title">实时 A4 纸面预览与导出 PDF（{lang}）</div>', unsafe_allow_html=True)
 
             col_cfg, col_sheet = st.columns([1, 1.6], gap="large")
-            photo_bytes = None
-            photo_mime = "image/jpeg"
+            photo_bytes = user_profile.get("photo_bytes")
+            photo_mime = user_profile.get("photo_mime", "image/jpeg")
             with col_cfg:
-                st.session_state["cand_name"] = st.text_input("姓名", value=st.session_state["cand_name"], placeholder="如：魏远晨")
-                st.session_state["cand_contact"] = st.text_input(
+                st.caption("已自动加载事实库长期保存的个人资料（如需永久更新可在「事实库」修改，此处微调也可顺手保存）")
+                exp_name = st.text_input("姓名", value=user_profile.get("name", ""), placeholder="如：魏远晨")
+                exp_contact = st.text_input(
                     "联系方式",
-                    value=st.session_state["cand_contact"],
+                    value=user_profile.get("contact", ""),
                     placeholder="电话 | 邮箱 | GitHub / 作品集链接",
                 )
+                new_photo_bytes = None
+                new_photo_mime = photo_mime
                 if lang == "ZH":
-                    photo_file = st.file_uploader("证件照（仅中文简历右上角显示）", type=["jpg", "jpeg", "png"])
+                    if photo_bytes:
+                        st.caption("已加载事实库中的长期中文证件照（如需更换可在下方重新上传）。")
+                    photo_file = st.file_uploader("更换证件照（可选，仅中文简历显示）", type=["jpg", "jpeg", "png"])
                     if photo_file is not None:
-                        photo_bytes = photo_file.getvalue()
-                        photo_mime = photo_file.type or "image/jpeg"
+                        new_photo_bytes = photo_file.getvalue()
+                        new_photo_mime = photo_file.type or "image/jpeg"
+                        photo_bytes = new_photo_bytes
+                        photo_mime = new_photo_mime
                 else:
                     st.caption("英文简历遵循海外/外企 ATS 规范，自动隐藏照片。")
 
+                if st.button("保存上述资料至长期事实库", width="stretch"):
+                    _save_vault_profile(
+                        vault_dir,
+                        name=exp_name,
+                        contact=exp_contact,
+                        photo_bytes=new_photo_bytes,
+                        photo_mime=new_photo_mime,
+                    )
+                    st.toast("个人资料已永久保存至本地事实库，下次无需重填！")
+                    st.rerun()
+
                 if st.button("确认无误，导出最终 PDF", type="primary", width="stretch"):
+                    # 顺手自动同步本次填写的姓名/联系方式/照片到事实库
+                    if exp_name.strip() or exp_contact.strip() or new_photo_bytes:
+                        _save_vault_profile(
+                            vault_dir,
+                            name=exp_name,
+                            contact=exp_contact,
+                            photo_bytes=new_photo_bytes,
+                            photo_mime=new_photo_mime,
+                        )
                     pdf_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.pdf"
                     with st.spinner("正在渲染单栏矢量 PDF 并巡检页数..."):
                         pres = export_resume_pdf(
                             full_md=st.session_state["edited_resume_md"],
                             output_pdf_path=pdf_path,
-                            candidate_name=st.session_state["cand_name"],
-                            contact_line=st.session_state["cand_contact"],
+                            candidate_name=exp_name,
+                            contact_line=exp_contact,
                             lang=lang,
                             photo_bytes=photo_bytes,
                             photo_mime=photo_mime,
@@ -926,8 +1040,8 @@ if st.session_state["view_mode"] == "agent":
                 clean_md = clean_resume_md_for_export(st.session_state["edited_resume_md"])
                 preview_html = render_resume_html(
                     clean_md=clean_md,
-                    candidate_name=st.session_state["cand_name"] or ("姓名" if lang == "ZH" else "Your Name"),
-                    contact_line=st.session_state["cand_contact"] or "Phone | Email | GitHub",
+                    candidate_name=exp_name or ("姓名" if lang == "ZH" else "Your Name"),
+                    contact_line=exp_contact or "Phone | Email | GitHub",
                     lang=lang,
                     photo_bytes=photo_bytes,
                     photo_mime=photo_mime,
@@ -959,13 +1073,43 @@ elif st.session_state["view_mode"] == "vault":
             st.rerun()
     st.caption("事实库维护好后切回顶部「任务画布」，后续每次投递直接粘贴 JD 即可，无需重复上传。personal/ 隐私目录绝不入库。")
 
+    # 长期个人基础信息卡（姓名 / 联系方式 / 中文证件照 —— 填一次永久自动带入所有简历导出）
+    with st.container(border=True):
+        st.markdown("**个人基础资料（长期保存在本地事实库，导出 PDF 自动带出，无需每次重填）**")
+        pc1, pc2, pc3 = st.columns([1.1, 2.0, 1.3])
+        p_name = pc1.text_input("姓名", value=user_profile.get("name", ""), placeholder="如：魏远晨", key="vp_name")
+        p_contact = pc2.text_input(
+            "联系方式",
+            value=user_profile.get("contact", ""),
+            placeholder="电话 | 邮箱 | GitHub / 作品集链接",
+            key="vp_contact",
+        )
+        p_photo = pc3.file_uploader("中文证件照 (JPG/PNG)", type=["jpg", "jpeg", "png"], key="vp_photo")
+        pb1, pb2, pb3 = st.columns([1.2, 1.2, 2.6])
+        if pb1.button("保存个人资料", type="primary", width="stretch"):
+            _save_vault_profile(
+                vault_dir,
+                name=p_name,
+                contact=p_contact,
+                photo_bytes=p_photo.getvalue() if p_photo else None,
+                photo_mime=(p_photo.type or "image/jpeg") if p_photo else "image/jpeg",
+            )
+            st.success("已长期保存至本地事实库！")
+            st.rerun()
+        if user_profile.get("photo_bytes") and pb2.button("清除已存照片", width="stretch"):
+            _save_vault_profile(vault_dir, name=p_name, contact=p_contact, clear_photo=True)
+            st.rerun()
+        if user_profile.get("photo_bytes"):
+            pb3.caption(f"当前已存证件照：`{user_profile.get('photo_filename')}`（仅中文 PDF 显示，英文自动隐藏）")
+
+    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+
     col_l, col_r = st.columns([1, 1.35], gap="large")
     with col_l:
         with st.container(border=True):
             st.markdown("**导入或追加旧简历**")
             uploaded = st.file_uploader("上传 PDF / Markdown / TXT", type=["pdf", "md", "txt"])
             pasted = st.text_area("或粘贴简历全文", height=180, placeholder="粘贴现有简历全文...")
-            ingest_provider = st.selectbox("解析引擎", ["deepseek", "gemini-lite"], index=0)
 
             if st.button("拆解为本地原子卡片", type="primary", width="stretch"):
                 raw_text = ""
@@ -980,10 +1124,10 @@ elif st.session_state["view_mode"] == "vault":
                     st.warning("请先上传或粘贴简历内容。")
                 else:
                     st.session_state["original_resume_text"] = raw_text
-                    with st.spinner("正在忠实提取原始事实、技能与指标..."):
-                        parsed_cards, stats = parse_resume_to_cards(raw_text, provider=ingest_provider)
+                    with st.spinner("正在调用默认解析引擎忠实提取原始事实、技能与指标..."):
+                        parsed_cards, stats = parse_resume_to_cards(raw_text, provider="deepseek")
                         saved = save_cards_to_vault(parsed_cards, vault_dir)
-                    st.success(f"已生成 {len(saved)} 张本地卡片（耗时 {stats['latency_sec']}s · ${stats['cost_usd']}）")
+                    st.success(f"已生成 {len(saved)} 张本地卡片（执行模型：`{stats['model']}` · 耗时 {stats['latency_sec']}s · ${stats['cost_usd']}）")
                     st.rerun()
 
     with col_r:

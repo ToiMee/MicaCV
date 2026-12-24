@@ -183,18 +183,14 @@ def score_and_tier_experiences(
     tier_rank = {"strong": 0, "borderline": 1, "skip": 2}
     ranked.sort(key=lambda x: (tier_rank.get(x["tier"], 1), -x["effective_score"]))
 
-    # 应用默认软上限（实习最多 4 个，项目最多 4 个；默认只把 strong 自动勾中，其余供人工决定）
-    cat_counts = {"internship": 0, "project": 0}
+    # 默认勾选排名前 6 条非 not_for 经历（保证一页纸内容充实，同时保留 3 级标签供用户随时反选）
+    default_pick_count = 6
+    picked_so_far = 0
     for item in ranked:
-        cat = item["category"]
-        if item["tier"] == "strong":
-            limit = DEFAULT_SOFT_LIMITS.get(cat, 4)
-            if cat_counts.get(cat, 0) < limit:
-                item["selected"] = True
-                cat_counts[cat] = cat_counts.get(cat, 0) + 1
-            else:
-                item["selected"] = False
-                item["reason"] += f"（默认软上限：该类已满 {limit} 段，如需保留可手动 +序号 捞回）"
+        hit_pref = "[命中已记住偏好" in item["reason"]
+        if not hit_pref and picked_so_far < default_pick_count:
+            item["selected"] = True
+            picked_so_far += 1
         else:
             item["selected"] = False
 
