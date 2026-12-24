@@ -14,7 +14,7 @@ import streamlit.components.v1 as components
 import yaml
 
 from src.evaluator import critique_resume, pairwise_ab_eval
-from src.ingest import load_resume_text, parse_and_merge_resume_to_vault
+from src.ingest import load_resume_text, merge_into_existing_card, parse_and_merge_resume_to_vault
 from src.interviewer import (
     apply_gap_answers_to_vault,
     generate_gap_questions,
@@ -48,8 +48,9 @@ st.set_page_config(
 st.markdown(
     """
 <style>
-  /* 隐藏默认顶栏装饰、Deploy、页脚与多余侧边栏 */
+  /* 隐藏默认顶栏装饰、Deploy、页脚、侧边栏，以及会与输入文字重叠的 Press Enter to apply 提示 */
   header[data-testid="stHeader"] { display: none !important; }
+  div[data-testid="InputInstructions"] { display: none !important; }
   section[data-testid="stSidebar"],
   button[data-testid="stExpandSidebarButton"],
   div[data-testid="collapsedControl"],
@@ -393,9 +394,10 @@ SESSION_PERSIST_KEYS = [
     "flow_stage", "job_id", "company_name", "source_url", "platform",
     "target_lang", "jd_text", "user_focus", "jd_profile", "intel_result",
     "selection_result", "selection_model", "selected_ids", "gap_questions",
-    "gap_model", "tailor_result", "edited_resume_md", "v1_resume_md",
-    "v2_resume_md", "active_resume_ver", "refine_done", "refine_meta",
-    "critique_result", "ab_result", "pdf_result",
+    "gap_answers", "gap_model", "tailor_result", "edited_resume_md",
+    "v1_resume_md", "v2_resume_md", "active_resume_ver", "refine_done",
+    "refine_meta", "critique_result", "ab_result", "pdf_result",
+    "last_saved_md_path",
 ]
 
 
@@ -435,6 +437,9 @@ def _list_session_snapshots(o_dir: Path) -> list[dict]:
 
 def _restore_session_snapshot(data: dict):
     """一键将本地历史留档恢复回当前任务画布。"""
+    for k in list(st.session_state.keys()):
+        if str(k).startswith(("node05_editor_", "ans_")):
+            del st.session_state[k]
     for k in SESSION_PERSIST_KEYS:
         if k in data:
             st.session_state[k] = data[k]
@@ -481,6 +486,7 @@ def _init_state():
         "selection_model": "",
         "selected_ids": [],
         "gap_questions": [],
+        "gap_answers": {},
         "gap_model": "",
         "tailor_result": None,
         "edited_resume_md": "",
@@ -493,6 +499,7 @@ def _init_state():
         "ab_result": None,
         "original_resume_text": "",
         "pdf_result": None,
+        "last_saved_md_path": "",
         "vault_mode": "我的私人库 (personal)",
         "custom_vault_path": r"D:\obsidian warehouse",
     }
@@ -504,11 +511,18 @@ def _init_state():
 def _reset_agent_flow():
     for k in [
         "company_name", "source_url", "jd_text", "user_focus", "jd_profile", "intel_result",
-        "selection_result", "selection_model", "selected_ids", "gap_questions", "gap_model",
-        "tailor_result", "edited_resume_md", "v1_resume_md", "v2_resume_md",
-        "refine_meta", "critique_result", "ab_result", "pdf_result",
+        "selection_result", "selection_model", "selected_ids", "gap_questions", "gap_answers",
+        "gap_model", "tailor_result", "edited_resume_md", "v1_resume_md", "v2_resume_md",
+        "refine_meta", "critique_result", "ab_result", "pdf_result", "last_saved_md_path",
     ]:
-        st.session_state[k] = [] if k in {"selected_ids", "gap_questions"} else ("" if k in {"company_name", "source_url", "jd_text", "user_focus", "edited_resume_md", "v1_resume_md", "v2_resume_md", "selection_model", "gap_model"} else ({} if k == "jd_profile" else None))
+        if k in {"selected_ids", "gap_questions"}:
+            st.session_state[k] = []
+        elif k in {"jd_profile", "gap_answers"}:
+            st.session_state[k] = {}
+        elif k in {"company_name", "source_url", "jd_text", "user_focus", "edited_resume_md", "v1_resume_md", "v2_resume_md", "selection_model", "gap_model", "last_saved_md_path"}:
+            st.session_state[k] = ""
+        else:
+            st.session_state[k] = None
     st.session_state["refine_done"] = False
     st.session_state["active_resume_ver"] = "V1"
     st.session_state["flow_stage"] = 0
@@ -713,9 +727,9 @@ if st.session_state["view_mode"] == "agent":
             if start_btn:
                 comp_name = st.session_state["company_name"].strip()
                 jd_with_company = f"目标公司：{comp_name}\n\n{jd_val.strip()}"
-                # Agent 自主连跑 Phase 1：三层情报尽调 -> 分层选品 -> 生成主动采访问题
-                with st.status("Agent 正在自主执行前半段流水线...", expanded=True) as status:
-                    st.write(f"01 · 正在针对「{comp_name}」解析 JD 并联网调研 L1 公司文化 / L2 业务线 / L3 具体项目线索...")
+                # 自动连跑阶段 1：三层情报尽调 -> 经历分层 -> 生成补充采访问题
+                with st.status("正在分析岗位情报、梳理经历与识别补充项...", expanded=True) as status:
+                    st.write(f"01 · 正在针对「{comp_name}」解析 JD 并联网核验三层公开情报...")
                     intel_res = run_company_research(
                         jd_text=jd_with_company,
                         user_focus=st.session_state["user_focus"],
@@ -771,7 +785,7 @@ if st.session_state["view_mode"] == "agent":
                         "status": "已调研(待选经历)",
                         "funnel_notes": "Agent 已自动完成情报与初筛，等待人工确认",
                     })
-                    status.update(label="前半段执行完成，已暂停等待你做关键确认", state="complete")
+                    status.update(label="情报与经历初筛已完成，请确认以下内容", state="complete")
 
                 st.session_state["flow_stage"] = 1
                 _save_session_snapshot(out_dir)
@@ -842,7 +856,7 @@ if st.session_state["view_mode"] == "agent":
                 n2_l, n2_r = st.columns([2.8, 1.8])
                 n2_l.markdown(
                     '<div class="node-kicker">NODE 02 · HUMAN CHECKPOINT（唯一暂停确认点）</div>'
-                    '<div class="node-title">确认入选经历与真实补充，交还 Agent 完成后续全流程</div>',
+                    '<div class="node-title">确认入选经历与补充细节</div>',
                     unsafe_allow_html=True,
                 )
                 n2_r.markdown(
@@ -852,7 +866,7 @@ if st.session_state["view_mode"] == "agent":
                     f'</div>',
                     unsafe_allow_html=True,
                 )
-                st.caption("已按相关性默认勾选前 6 条经历（可自由增删），确认后 Agent 将自动完成：回写事实库 → 零幻觉定制 → 反幻觉核验 → 跨模型毒舌评审 → A4 预览。")
+                st.caption("已按相关性默认勾选前 6 条经历（可自由增删），确认后将自动生成定制简历、完成独立评审并渲染 A4 预览。")
 
                 col_sel, col_gap = st.columns([1.28, 1], gap="large")
                 with col_sel:
@@ -896,18 +910,27 @@ if st.session_state["view_mode"] == "agent":
                         st.caption(f"温和提示：当前勾选 {len(new_selected)} 段经历，导出时请注意一页纸篇幅。")
 
                 with col_gap:
-                    st.markdown("**2. 主动缺口采访**（可选：填完自动沉淀回本地事实库）")
+                    st.markdown("**2. 主动缺口采访**（可选：输入内容自动暂存，返回重选不丢失）")
                     answers_payload = []
+                    saved_gap_map = st.session_state.get("gap_answers") or {}
                     for q in st.session_state["gap_questions"]:
-                        st.markdown(f"**{q['qid']}** · {q['question']}")
+                        qid = q["qid"]
+                        st.markdown(f"**{qid}** · {q['question']}")
                         st.caption(f"参考：{q['example_answer']}")
-                        ans = st.text_input("你的真实补充（留空即跳过）", key=f"ans_{q['qid']}")
+                        ans = st.text_area(
+                            "你的真实补充（留空即跳过）",
+                            value=saved_gap_map.get(qid, ""),
+                            height=78,
+                            key=f"ans_{st.session_state['job_id']}_{qid}",
+                        )
+                        saved_gap_map[qid] = ans
                         answers_payload.append({
-                            "qid": q["qid"],
+                            "qid": qid,
                             "target_card_id": q["target_card_id"],
                             "question": q["question"],
                             "answer": ans,
                         })
+                    st.session_state["gap_answers"] = saved_gap_map
 
                 st.divider()
                 p_c1, p_c2, p_c3 = st.columns([1.45, 1.35, 1.5])
@@ -926,11 +949,11 @@ if st.session_state["view_mode"] == "agent":
                 auto_judge_provider = "gemini" if auto_gen_provider == "deepseek" else "deepseek"
 
                 p_c3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                if p_c3.button("确认并让 Agent 自动完成后续流程 →", type="primary", width="stretch"):
+                if p_c3.button("确认并生成定制简历 →", type="primary", width="stretch"):
                     if not st.session_state["selected_ids"]:
                         st.warning("请至少勾选 1 段经历再继续。")
                     else:
-                        with st.status("Agent 正在自动执行后半段全流程...", expanded=True) as status:
+                        with st.status("正在生成定制简历并完成独立评审...", expanded=True) as status:
                             updated = apply_gap_answers_to_vault(answers_payload, cards, vault_dir)
                             if updated:
                                 st.write(f"已将真实补充自动回写进 {len(updated)} 张本地事实库卡片。")
@@ -961,6 +984,7 @@ if st.session_state["view_mode"] == "agent":
                             st.session_state["refine_meta"] = None
                             md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
                             md_path.write_text(tres["full_md"], encoding="utf-8")
+                            st.session_state["last_saved_md_path"] = str(md_path.resolve())
 
                             st.write("04 · 正在切换异构裁判模型执行 15 秒 HR 速扫与 Mentor 3 追问预测...")
                             clean_body = clean_resume_md_for_export(tres["full_md"])
@@ -983,7 +1007,7 @@ if st.session_state["view_mode"] == "agent":
                                 "resume_md_path": str(md_path.relative_to(ROOT_DIR)).replace("\\", "/"),
                                 "funnel_notes": f"反幻觉={'PASS' if audit['zero_hallucination_pass'] else 'ALERT'} | HR15s={cr['hr_15s_verdict']}({cr['hr_15s_score_out_of_10']}/10)",
                             })
-                            status.update(label="全流程执行完毕，所有步骤已解锁可回溯", state="complete")
+                            status.update(label="定制简历与独立评审已完成，请在下方审阅并导出", state="complete")
 
                         st.session_state["flow_stage"] = 2
                         _save_session_snapshot(out_dir)
@@ -1009,9 +1033,9 @@ if st.session_state["view_mode"] == "agent":
         audit = tres["anti_hallucination_audit"]
         lang = tres["language"]
 
-        _flow_connector("已自动完成零幻觉重构、Diff 校验与跨模型毒舌评审")
+        _flow_connector("已完成零幻觉定制、反幻觉校验与跨模型独立评审")
 
-        # 节点 03 & 04：定制终审与跨模型评审（明确展示生成模型 + 裁判模型）
+        # 节点 03 & 04：跨模型诊断与可选 1 轮精修（点击生成 V2 后自动收起为已完成摘要，直达 NODE 05 对比修改）
         gen_m_name = tres["stats"]["model"] + (" (容灾)" if tres["stats"].get("fallback_used") else "")
         judge_m_name = (
             st.session_state["critique_result"]["stats"]["model"]
@@ -1022,8 +1046,8 @@ if st.session_state["view_mode"] == "agent":
         with st.container(border=True):
             n3_l, n3_r = st.columns([2.6, 2.2])
             n3_l.markdown(
-                '<div class="node-kicker">NODE 03 & 04 · COMPLETED · REVIEW & REFINE</div>'
-                '<div class="node-title">零幻觉 Markdown 终审与跨模型独立诊断</div>',
+                f'<div class="node-kicker">NODE 03 & 04 · {"COMPLETED" if st.session_state["refine_done"] else "REVIEW & REFINE"}</div>'
+                f'<div class="node-title">跨模型独立诊断与精修建议</div>',
                 unsafe_allow_html=True,
             )
             n3_r.markdown(
@@ -1044,218 +1068,276 @@ if st.session_state["view_mode"] == "agent":
                     unsafe_allow_html=True,
                 )
 
-            col_md, col_ev = st.columns([1.2, 1], gap="large")
-            with col_md:
-                st.markdown("**Markdown 简历正文**（支持直接微调，右侧与下方 A4 预览实时联动）")
-                body_part, notes_part = _split_resume_and_advisor_notes(st.session_state["edited_resume_md"])
-                edited_body = st.text_area("简历正文", value=body_part, height=420, label_visibility="collapsed")
-                st.session_state["edited_resume_md"] = (
-                    f"{edited_body.strip()}\n\n{notes_part}" if notes_part else edited_body.strip()
-                )
-                if st.button("保存 Markdown 修订", width="stretch"):
-                    md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
-                    md_path.write_text(st.session_state["edited_resume_md"], encoding="utf-8")
-                    _save_session_snapshot(out_dir)
-                    st.toast("已保存 Markdown 修订稿与本地任务留档。")
-
-            with col_ev:
-                t_hr, t_mentor, t_notes = st.tabs(["HR 15秒速扫", "Mentor 3追问", "顾问批注"])
-                with t_hr:
+            if not st.session_state["refine_done"]:
+                col_hr, col_side = st.columns([1.2, 1], gap="large")
+                with col_hr:
                     if st.session_state["critique_result"]:
                         cr = st.session_state["critique_result"]["critique"]
-                        st.markdown(f"**初筛结论：`{cr['hr_15s_verdict']}`（{cr['hr_15s_score_out_of_10']}/10）**")
+                        st.markdown(f"**HR 15秒速扫结论：`{cr['hr_15s_verdict']}`（{cr['hr_15s_score_out_of_10']}/10）**")
                         st.write(cr["first_impression_15s"])
-                        st.markdown("**最需修正的 2 个硬伤（勾选批准采纳项）**")
+                        st.markdown("**最需修正的 2 个硬伤（默认全选，取消勾选可跳过）**")
 
                         approved = []
                         for idx_d, d in enumerate(cr["top_2_dealbreakers"]):
                             use_fix = st.checkbox(
                                 f"采纳：{d['issue']}",
                                 value=True,
-                                key=f"approve_fix_{idx_d}",
-                                disabled=st.session_state["refine_done"],
+                                key=f"approve_fix_{st.session_state['job_id']}_{idx_d}",
                             )
                             st.caption(f"建议改法：{d['fix']}")
                             if use_fix:
                                 approved.append(d)
 
                         st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
-                        if not st.session_state["refine_done"]:
-                            if st.button("批准所选建议，精修 1 轮（V1 → V2）", type="primary", width="stretch"):
-                                if not approved:
-                                    st.warning("请至少勾选 1 条建议再精修。")
+                        if st.button("批准所选建议，生成 V2 精修版并进入下方对比 →", type="primary", width="stretch"):
+                            if not approved:
+                                st.warning("请至少勾选 1 条建议再精修。")
+                            else:
+                                auto_gen_p = "deepseek" if lang == "ZH" else "gemini"
+                                auto_judge_p = "gemini" if auto_gen_p == "deepseek" else "deepseek"
+                                fresh_cards = load_vault_cards(vault_dir)
+                                cmap = {c["meta"]["id"]: c for c in fresh_cards}
+                                edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
+                                domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
+                                src_cards = edu_cards + [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap] + domain_cards
+
+                                v1_body, notes_tail = _split_resume_and_advisor_notes(st.session_state["v1_resume_md"])
+                                with st.spinner("正在生成 V2 精修版并执行异构模型 V1/V2 防退化验收..."):
+                                    ref = refine_resume_with_critique(
+                                        v1_body_md=v1_body,
+                                        approved_fixes=approved,
+                                        source_cards=src_cards,
+                                        jd_text=st.session_state["jd_text"],
+                                        language=lang,
+                                        provider=auto_gen_p,
+                                    )
+                                    v2_full = f"{ref['refined_body_md'].strip()}\n\n{notes_tail}" if notes_tail else ref["refined_body_md"].strip()
+                                    v1_clean = clean_resume_md_for_export(st.session_state["v1_resume_md"])
+                                    v2_clean = clean_resume_md_for_export(v2_full)
+                                    reg_ab = pairwise_ab_eval(
+                                        original_resume=v1_clean,
+                                        tailored_resume=v2_clean,
+                                        jd_text=st.session_state["jd_text"],
+                                        judge_provider=auto_judge_p,
+                                    )
+
+                                st.session_state["v2_resume_md"] = v2_full
+                                st.session_state["refine_done"] = True
+                                st.session_state["refine_meta"] = {
+                                    "model": ref["stats"]["model"],
+                                    "cost_usd": ref["stats"]["cost_usd"],
+                                    "audit": ref["anti_hallucination_audit"],
+                                    "ab": reg_ab,
+                                    "judge_model": reg_ab["stats"]["model"],
+                                }
+                                v2_hall_ok = ref["anti_hallucination_audit"]["zero_hallucination_pass"]
+                                use_v2 = v2_hall_ok and (reg_ab["winner"] != "original")
+                                if use_v2:
+                                    st.session_state["edited_resume_md"] = v2_full
+                                    st.session_state["active_resume_ver"] = "V2"
+                                    st.session_state["tailor_result"]["anti_hallucination_audit"] = ref["anti_hallucination_audit"]
+                                    st.session_state["refine_meta"]["auto_rollback_reason"] = ""
+                                    md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
+                                    md_path.write_text(v2_full, encoding="utf-8")
+                                    st.session_state["last_saved_md_path"] = str(md_path.resolve())
                                 else:
-                                    auto_gen_p = "deepseek" if lang == "ZH" else "gemini"
-                                    auto_judge_p = "gemini" if auto_gen_p == "deepseek" else "deepseek"
-                                    fresh_cards = load_vault_cards(vault_dir)
-                                    cmap = {c["meta"]["id"]: c for c in fresh_cards}
-                                    edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
-                                    domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
-                                    src_cards = edu_cards + [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap] + domain_cards
-
-                                    v1_body, notes_tail = _split_resume_and_advisor_notes(st.session_state["v1_resume_md"])
-                                    with st.spinner("正在执行唯一 1 轮零幻觉精修 + 异构模型 V1/V2 防退化验收..."):
-                                        ref = refine_resume_with_critique(
-                                            v1_body_md=v1_body,
-                                            approved_fixes=approved,
-                                            source_cards=src_cards,
-                                            jd_text=st.session_state["jd_text"],
-                                            language=lang,
-                                            provider=auto_gen_p,
-                                        )
-                                        v2_full = f"{ref['refined_body_md'].strip()}\n\n{notes_tail}" if notes_tail else ref["refined_body_md"].strip()
-                                        v1_clean = clean_resume_md_for_export(st.session_state["v1_resume_md"])
-                                        v2_clean = clean_resume_md_for_export(v2_full)
-                                        reg_ab = pairwise_ab_eval(
-                                            original_resume=v1_clean,
-                                            tailored_resume=v2_clean,
-                                            jd_text=st.session_state["jd_text"],
-                                            judge_provider=auto_judge_p,
-                                        )
-
-                                    st.session_state["v2_resume_md"] = v2_full
-                                    st.session_state["refine_done"] = True
-                                    st.session_state["refine_meta"] = {
-                                        "model": ref["stats"]["model"],
-                                        "cost_usd": ref["stats"]["cost_usd"],
-                                        "audit": ref["anti_hallucination_audit"],
-                                        "ab": reg_ab,
-                                        "judge_model": reg_ab["stats"]["model"],
-                                    }
-                                    # Smart Default：仅当 V2 反幻觉通过且盲测不输给 V1 时自动采用 V2；否则自动回退保留 V1 并明确告知用户！
-                                    v2_hall_ok = ref["anti_hallucination_audit"]["zero_hallucination_pass"]
-                                    use_v2 = v2_hall_ok and (reg_ab["winner"] != "original")
-                                    if use_v2:
-                                        st.session_state["edited_resume_md"] = v2_full
-                                        st.session_state["active_resume_ver"] = "V2"
-                                        st.session_state["tailor_result"]["anti_hallucination_audit"] = ref["anti_hallucination_audit"]
-                                        st.session_state["refine_meta"]["auto_rollback_reason"] = ""
-                                        md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
-                                        md_path.write_text(v2_full, encoding="utf-8")
-                                    else:
-                                        reason = (
-                                            "V2 触发确定性反幻觉拦截（出现事实库外数字或技能）"
-                                            if not v2_hall_ok
-                                            else "跨模型防退化盲测判定 V1 初稿整体优于 V2"
-                                        )
-                                        st.session_state["edited_resume_md"] = st.session_state["v1_resume_md"]
-                                        st.session_state["active_resume_ver"] = "V1"
-                                        st.session_state["refine_meta"]["auto_rollback_reason"] = reason
-                                    _save_session_snapshot(out_dir)
-                                    st.rerun()
-                        else:
-                            rm = st.session_state["refine_meta"]
-                            reg_winner = rm["ab"]["winner"]
-                            rollback_reason = rm.get("auto_rollback_reason", "")
-                            auto_picked = "V1" if rollback_reason else "V2"
-                            if rollback_reason:
-                                st.warning(f"已自动为你回退并保留 V1 初稿（原因：{rollback_reason}）。如仍想查看对比，可在下方手动切换 V2。")
-                            verdict_zh = (
-                                "V2 精修版胜出（已自动采用 V2）" if (reg_winner == "tailored" and auto_picked == "V2")
-                                else ("V1 / V2 持平（已自动采用 V2）" if (reg_winner == "tie" and auto_picked == "V2")
-                                      else f"已自动回退保留 V1（{rollback_reason}）")
-                            )
-                            cls_bar = "status-pass" if (rm["audit"]["zero_hallucination_pass"] and reg_winner != "original") else "status-warn"
-                            audit_str = (
-                                "PASS (0违规)"
-                                if rm["audit"]["zero_hallucination_pass"]
-                                else f"拦截 {rm['audit']['hallucination_count']} 处"
-                            )
-                            st.markdown(
-                                f'<div class="status-bar {cls_bar}">'
-                                f'<strong>已完成 1 轮有界精修（硬上限已终止，防无限循环）</strong><br/>'
-                                f'精修模型 <code>{rm["model"]}</code> · 验收裁判 <code>{rm["judge_model"]}</code> · '
-                                f'反幻觉：<strong>{audit_str}</strong><br/>'
-                                f'防退化盲测验收：<strong>{verdict_zh}</strong>（V1 {rm["ab"]["scores_original"]} vs V2 {rm["ab"]["scores_tailored"]}）<br/>'
-                                f'<span style="font-size:12px;">{rm["ab"]["decisive_reason"]}</span>'
-                                f'</div>',
-                                unsafe_allow_html=True,
-                            )
-                            rb1, rb2 = st.columns(2)
-                            if rb1.button(
-                                "使用 V1 初稿（回滚）" if st.session_state["active_resume_ver"] == "V2" else "当前：V1 初稿",
-                                type="secondary" if st.session_state["active_resume_ver"] == "V2" else "primary",
-                                width="stretch",
-                            ):
-                                st.session_state["edited_resume_md"] = st.session_state["v1_resume_md"]
-                                st.session_state["active_resume_ver"] = "V1"
+                                    reason = (
+                                        "V2 触发确定性反幻觉拦截（出现事实库外数字或技能）"
+                                        if not v2_hall_ok
+                                        else "跨模型防退化盲测判定 V1 初稿整体优于 V2"
+                                    )
+                                    st.session_state["edited_resume_md"] = st.session_state["v1_resume_md"]
+                                    st.session_state["active_resume_ver"] = "V1"
+                                    st.session_state["refine_meta"]["auto_rollback_reason"] = reason
+                                _save_session_snapshot(out_dir)
                                 st.rerun()
-                            if rb2.button(
-                                "当前：V2 精修版" if st.session_state["active_resume_ver"] == "V2" else "切回 V2 精修版",
-                                type="primary" if st.session_state["active_resume_ver"] == "V2" else "secondary",
-                                width="stretch",
-                            ):
-                                st.session_state["edited_resume_md"] = st.session_state["v2_resume_md"]
-                                st.session_state["active_resume_ver"] = "V2"
-                                st.rerun()
-                with t_mentor:
+
+                with col_side:
+                    t_mentor, t_notes = st.tabs(["Mentor 3追问", "顾问批注"])
+                    with t_mentor:
+                        if st.session_state["critique_result"]:
+                            cr = st.session_state["critique_result"]["critique"]
+                            for i, q in enumerate(cr["mentor_3_tough_questions"], 1):
+                                st.markdown(f"**{i}. {q['question']}**")
+                                st.caption(f"考察意图：{q['why_asked']}")
+                            if st.session_state["ab_result"]:
+                                ab = st.session_state["ab_result"]
+                                st.divider()
+                                st.markdown(f"**匿名 A/B 盲测胜方：`{ab['winner'].upper()}`**")
+                                st.caption(f"原版 {ab['scores_original']} vs 定制版 {ab['scores_tailored']}")
+                    with t_notes:
+                        _, notes_only = _split_resume_and_advisor_notes(st.session_state["edited_resume_md"])
+                        st.markdown(notes_only or "暂无批注。")
+            else:
+                # 已完成 V2 精修：自动收起诊断区，直接引导进入下方 NODE 05 进行 V1/V2 对比与在线修改
+                rm = st.session_state["refine_meta"]
+                st.caption(
+                    f"已完成 1 轮精修与 V1/V2 防退化验收（精修 `{rm['model']}` · 裁判 `{rm['judge_model']}`），"
+                    f"请直接在下方 NODE 05 对比、选择或上手修改简历正文。"
+                )
+                with st.expander("展开回溯 HR 15秒速扫、Mentor 3追问与顾问批注", expanded=False):
+                    rc1, rc2 = st.columns([1, 1], gap="large")
                     if st.session_state["critique_result"]:
                         cr = st.session_state["critique_result"]["critique"]
+                        rc1.markdown(f"**HR 15秒速扫：`{cr['hr_15s_verdict']}`（{cr['hr_15s_score_out_of_10']}/10）**")
+                        rc1.write(cr["first_impression_15s"])
                         for i, q in enumerate(cr["mentor_3_tough_questions"], 1):
-                            st.markdown(f"**{i}. {q['question']}**")
-                            st.caption(f"考察意图：{q['why_asked']}")
-                        if st.session_state["ab_result"]:
-                            ab = st.session_state["ab_result"]
-                            st.divider()
-                            st.markdown(f"**匿名 A/B 盲测胜方：`{ab['winner'].upper()}`**")
-                            st.caption(f"原版 {ab['scores_original']} vs 定制版 {ab['scores_tailored']}")
-                with t_notes:
+                            rc2.markdown(f"**{i}. {q['question']}**")
+                            rc2.caption(f"考察意图：{q['why_asked']}")
                     _, notes_only = _split_resume_and_advisor_notes(st.session_state["edited_resume_md"])
-                    st.markdown(notes_only or "暂无批注。")
+                    if notes_only:
+                        st.divider()
+                        st.markdown(notes_only)
 
-        _flow_connector("确认 Markdown 无误后，实时预览并导出 1 页纸 PDF")
+        _flow_connector("对比版本、在线精修正文，确认后导出 1 页纸 PDF")
 
-        # 节点 05：实时 A4 纸张预览与最终导出 PDF（自动读取事实库长期保存的姓名、联系方式与证件照）
+        # 节点 05：V1 / V2 对比切换 + 在线修改 Markdown + 实时 A4 纸面预览与导出 PDF（个人资料完全从事实库读取）
+        exp_name = user_profile.get("name", "").strip()
+        exp_contact = user_profile.get("contact", "").strip()
+        photo_bytes = user_profile.get("photo_bytes")
+        photo_mime = user_profile.get("photo_mime", "image/jpeg")
+
         with st.container(border=True):
-            st.markdown('<div class="node-kicker">NODE 05 · FINAL EXPORT</div>', unsafe_allow_html=True)
-            st.markdown(f'<div class="node-title">实时 A4 纸面预览与导出 PDF（{lang}）</div>', unsafe_allow_html=True)
+            n5_l, n5_r = st.columns([2.5, 2.3])
+            n5_l.markdown(
+                f'<div class="node-kicker">NODE 05 · COMPARE, EDIT & EXPORT</div>'
+                f'<div class="node-title">版本对比、在线修改与导出 A4 PDF（{lang}）</div>',
+                unsafe_allow_html=True,
+            )
+            photo_tag = (
+                "已载入中文证件照" if (lang == "ZH" and photo_bytes)
+                else ("英文版自动隐藏照片" if lang == "EN" else "未上传证件照")
+            )
+            n5_r.markdown(
+                f'<div style="text-align:right;font-size:12px;color:#52525B;padding-top:8px;">'
+                f'事实库个人资料：<code>{exp_name or "未填写"}</code> · {photo_tag}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
 
-            col_cfg, col_sheet = st.columns([1, 1.6], gap="large")
-            photo_bytes = user_profile.get("photo_bytes")
-            photo_mime = user_profile.get("photo_mime", "image/jpeg")
-            with col_cfg:
-                st.caption("已自动加载事实库长期保存的个人资料（如需永久更新可在「事实库」修改，此处微调也可顺手保存）")
-                exp_name = st.text_input("姓名", value=user_profile.get("name", ""), placeholder="如：魏远晨")
-                exp_contact = st.text_input(
-                    "联系方式",
-                    value=user_profile.get("contact", ""),
-                    placeholder="电话 | 邮箱 | GitHub / 作品集链接",
-                )
-                new_photo_bytes = None
-                new_photo_mime = photo_mime
-                if lang == "ZH":
-                    if photo_bytes:
-                        st.caption("已加载事实库中的长期中文证件照（如需更换可在下方重新上传）。")
-                    photo_file = st.file_uploader("更换证件照（可选，仅中文简历显示）", type=["jpg", "jpeg", "png"])
-                    if photo_file is not None:
-                        new_photo_bytes = photo_file.getvalue()
-                        new_photo_mime = photo_file.type or "image/jpeg"
-                        photo_bytes = new_photo_bytes
-                        photo_mime = new_photo_mime
-                else:
-                    st.caption("英文简历遵循海外/外企 ATS 规范，自动隐藏照片。")
-
-                if st.button("保存上述资料至长期事实库", width="stretch"):
-                    _save_vault_profile(
-                        vault_dir,
-                        name=exp_name,
-                        contact=exp_contact,
-                        photo_bytes=new_photo_bytes,
-                        photo_mime=new_photo_mime,
-                    )
-                    st.toast("个人资料已永久保存至本地事实库，下次无需重填！")
+            if not exp_name or not exp_contact:
+                w1, w2 = st.columns([3.5, 1.3])
+                w1.info("姓名、联系方式与中文证件照统一保存在「事实库」，当前尚未完善，导出前建议先补充一次（永久生效）。")
+                if w2.button("前往「事实库」完善资料", width="stretch", key="goto_vault_profile"):
+                    st.session_state["view_mode"] = "vault"
                     st.rerun()
 
-                if st.button("确认无误，导出最终 PDF", type="primary", width="stretch"):
-                    # 顺手自动同步本次填写的姓名/联系方式/照片到事实库
-                    if exp_name.strip() or exp_contact.strip() or new_photo_bytes:
-                        _save_vault_profile(
-                            vault_dir,
-                            name=exp_name,
-                            contact=exp_contact,
-                            photo_bytes=new_photo_bytes,
-                            photo_mime=new_photo_mime,
+            col_edit, col_sheet = st.columns([1.22, 1.38], gap="large")
+            with col_edit:
+                # 若已生成 V2，在左侧直接给出 V1 vs V2 验收结论、切换按钮与并排原文对比
+                if st.session_state["refine_done"] and st.session_state.get("v2_resume_md"):
+                    rm = st.session_state["refine_meta"]
+                    reg_winner = rm["ab"]["winner"]
+                    rollback_reason = rm.get("auto_rollback_reason", "")
+                    auto_picked = "V1" if rollback_reason else "V2"
+                    if rollback_reason:
+                        st.warning(f"已自动回退保留 V1 初稿（原因：{rollback_reason}）。你仍可在下方并排对比或手动切换到 V2。")
+                    verdict_zh = (
+                        "V2 精修版胜出（默认采用 V2）" if (reg_winner == "tailored" and auto_picked == "V2")
+                        else ("V1 / V2 持平（默认采用 V2）" if (reg_winner == "tie" and auto_picked == "V2")
+                              else f"默认保留 V1（{rollback_reason}）")
+                    )
+                    cls_bar = "status-pass" if (rm["audit"]["zero_hallucination_pass"] and reg_winner != "original") else "status-warn"
+                    audit_str = (
+                        "PASS (0违规)"
+                        if rm["audit"]["zero_hallucination_pass"]
+                        else f"拦截 {rm['audit']['hallucination_count']} 处"
+                    )
+                    st.markdown(
+                        f'<div class="status-bar {cls_bar}">'
+                        f'<strong>V1 vs V2 验收结果：{verdict_zh}</strong> · 反幻觉：<strong>{audit_str}</strong><br/>'
+                        f'评分：V1 {rm["ab"]["scores_original"]} vs V2 {rm["ab"]["scores_tailored"]}<br/>'
+                        f'<span style="font-size:12px;">{rm["ab"]["decisive_reason"]}</span>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                    sw1, sw2 = st.columns(2)
+                    cur_ver = st.session_state["active_resume_ver"]
+                    if sw1.button(
+                        "当前采用：V1 初稿" if cur_ver == "V1" else "切换采用 V1 初稿",
+                        type="primary" if cur_ver == "V1" else "secondary",
+                        width="stretch",
+                        key="pick_v1_node05",
+                    ):
+                        st.session_state["edited_resume_md"] = st.session_state["v1_resume_md"]
+                        st.session_state["active_resume_ver"] = "V1"
+                        st.rerun()
+                    if sw2.button(
+                        "当前采用：V2 精修版" if cur_ver == "V2" else "切换采用 V2 精修版",
+                        type="primary" if cur_ver == "V2" else "secondary",
+                        width="stretch",
+                        key="pick_v2_node05",
+                    ):
+                        st.session_state["edited_resume_md"] = st.session_state["v2_resume_md"]
+                        st.session_state["active_resume_ver"] = "V2"
+                        st.rerun()
+
+                    tab_ed, tab_cmp = st.tabs([f"直接修改当前正文（{cur_ver}）", "V1 vs V2 并排对比"])
+                    with tab_ed:
+                        body_part, notes_part = _split_resume_and_advisor_notes(st.session_state["edited_resume_md"])
+                        ed_key = f"node05_editor_{st.session_state['job_id']}_{cur_ver}"
+                        edited_body = st.text_area(
+                            "简历正文（可直接修改）",
+                            value=body_part,
+                            height=440,
+                            key=ed_key,
+                            label_visibility="collapsed",
                         )
+                        st.caption("修改完成后点击文本框外或按 Ctrl+Enter，右侧 A4 预览即刻刷新。")
+                        merged_md = f"{edited_body.strip()}\n\n{notes_part}" if notes_part else edited_body.strip()
+                        st.session_state["edited_resume_md"] = merged_md
+                    with tab_cmp:
+                        v1_clean_cmp = clean_resume_md_for_export(st.session_state["v1_resume_md"])
+                        v2_clean_cmp = clean_resume_md_for_export(st.session_state["v2_resume_md"])
+                        cc1, cc2 = st.columns(2, gap="small")
+                        with cc1:
+                            st.markdown("**V1 初稿**")
+                            with st.container(height=420, border=True):
+                                st.markdown(v1_clean_cmp)
+                        with cc2:
+                            st.markdown("**V2 精修版**")
+                            with st.container(height=420, border=True):
+                                st.markdown(v2_clean_cmp)
+                else:
+                    st.markdown("**直接修改简历正文（Markdown，实时联动右侧 A4 预览）**")
+                    body_part, notes_part = _split_resume_and_advisor_notes(st.session_state["edited_resume_md"])
+                    ed_key = f"node05_editor_{st.session_state['job_id']}_V1"
+                    edited_body = st.text_area(
+                        "简历正文（可直接修改）",
+                        value=body_part,
+                        height=470,
+                        key=ed_key,
+                        label_visibility="collapsed",
+                    )
+                    st.caption("修改完成后点击文本框外或按 Ctrl+Enter，右侧 A4 预览即刻刷新。")
+                    merged_md = f"{edited_body.strip()}\n\n{notes_part}" if notes_part else edited_body.strip()
+                    st.session_state["edited_resume_md"] = merged_md
+
+                st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
+                md_filename = f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
+                b_md1, b_md2 = st.columns(2)
+                if b_md1.button("保存 Markdown 修订", width="stretch", key="save_md_node05"):
+                    md_path = out_dir / md_filename
+                    md_path.write_text(st.session_state["edited_resume_md"], encoding="utf-8")
+                    st.session_state["last_saved_md_path"] = str(md_path.resolve())
+                    _save_session_snapshot(out_dir)
+                    st.toast(f"已保存至：{md_path.resolve()}")
+                b_md2.download_button(
+                    "下载 .md 文件",
+                    data=clean_resume_md_for_export(st.session_state["edited_resume_md"]).encode("utf-8"),
+                    file_name=md_filename,
+                    mime="text/markdown",
+                    width="stretch",
+                    key="dl_md_node05",
+                )
+                saved_md_display = st.session_state.get("last_saved_md_path") or str((out_dir / md_filename).resolve())
+                st.caption(f"Markdown 本地保存位置：`{saved_md_display}`")
+
+                if st.button("确认无误，导出最终 1 页纸 PDF", type="primary", width="stretch", key="export_pdf_node05"):
+                    md_path = out_dir / md_filename
+                    md_path.write_text(st.session_state["edited_resume_md"], encoding="utf-8")
+                    st.session_state["last_saved_md_path"] = str(md_path.resolve())
                     pdf_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.pdf"
                     with st.spinner("正在渲染单栏矢量 PDF 并巡检页数..."):
                         pres = export_resume_pdf(
@@ -1280,13 +1362,15 @@ if st.session_state["view_mode"] == "agent":
                     if pr["fits_one_page"]:
                         st.markdown('<div class="status-bar status-pass">导出成功 · <strong>1 页纸</strong> · ATS 文本可选中</div>', unsafe_allow_html=True)
                     else:
-                        st.markdown(f'<div class="status-bar status-warn">当前共 <strong>{pr["page_count"]} 页</strong>，建议在上方微调精简 2–3 行后重导。</div>', unsafe_allow_html=True)
+                        st.markdown(f'<div class="status-bar status-warn">当前共 <strong>{pr["page_count"]} 页</strong>，建议在左侧精简 2–3 行后重新导出。</div>', unsafe_allow_html=True)
+                    st.caption(f"PDF 本地保存位置：`{Path(pr['pdf_path']).resolve()}`")
                     st.download_button(
                         "下载 PDF 简历",
                         data=Path(pr["pdf_path"]).read_bytes(),
                         file_name=Path(pr["pdf_path"]).name,
                         mime="application/pdf",
                         width="stretch",
+                        key="dl_pdf_node05",
                     )
 
             with col_sheet:
@@ -1303,7 +1387,7 @@ if st.session_state["view_mode"] == "agent":
                     "<body>",
                     "<body style='background:#EAEAE5;padding:18px;margin:0;'><div style='background:#FFFFFF;max-width:760px;margin:0 auto;padding:30px 36px;box-shadow:0 4px 18px rgba(0,0,0,0.08);border-radius:3px;'>",
                 ).replace("</body>", "</div></body>")
-                components.html(framed_html, height=740, scrolling=True)
+                components.html(framed_html, height=760, scrolling=True)
 
 
 # ======================== 视图 B：事实库管理（含事实库来源切换） ========================
@@ -1422,6 +1506,54 @@ elif st.session_state["view_mode"] == "vault":
                             yaml_block = yaml.safe_dump(m, allow_unicode=True, sort_keys=False).strip()
                             Path(c["file_path"]).write_text(f"---\n{yaml_block}\n---\n\n{edited_body.strip()}\n", encoding="utf-8")
                             st.toast("已保存至本地卡片。")
+
+                if len(cards) >= 2:
+                    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+                    with st.expander("手动合并两张经历卡片（如：合并同机构两段不同时间的实习）"):
+                        st.caption("默认建议拆开存储，方便按不同岗位灵活选品；如果你希望把同公司的两段经历永久合为一张，可在此无损合并。")
+                        card_labels = [f"{c['meta'].get('title')} ({c['meta'].get('period') or c['meta'].get('id')})" for c in cards]
+                        mc1, mc2 = st.columns(2)
+                        idx_a = mc1.selectbox("主卡片（保留并合入）", range(len(cards)), format_func=lambda i: card_labels[i], key="merge_card_a")
+                        idx_b = mc2.selectbox(
+                            "被合并卡片（合入主卡片后移除）",
+                            range(len(cards)),
+                            index=1 if len(cards) > 1 else 0,
+                            format_func=lambda i: card_labels[i],
+                            key="merge_card_b",
+                        )
+                        mt1, mt2 = st.columns(2)
+                        new_title = mt1.text_input("合并后标题（留空沿用主卡片）", placeholder="如：洛阳市考古研究院 实习生（活动运营 / GIS）", key="merge_new_title")
+                        new_period = mt2.text_input("合并后时间段（留空沿用主卡片）", placeholder="如：2023.07 - 2024.08", key="merge_new_period")
+                        if st.button("确认无损合并两张卡片", width="stretch", key="confirm_manual_merge"):
+                            if idx_a == idx_b:
+                                st.warning("请选择两张不同的卡片。")
+                            else:
+                                ca, cb = cards[idx_a], cards[idx_b]
+                                sec_title = cb["meta"].get("title", "")
+                                sec_period = cb["meta"].get("period", "")
+                                sec_facts = []
+                                for ln in cb["body"].splitlines():
+                                    s = ln.strip()
+                                    if s.startswith("- "):
+                                        sec_facts.append(f"【{sec_title} {sec_period}】{s[2:].strip()}")
+                                if not sec_facts and cb["body"].strip():
+                                    sec_facts.append(f"【{sec_title} {sec_period}】{cb['body'].strip()[:300]}")
+                                merge_into_existing_card(
+                                    existing_card=ca,
+                                    new_facts=sec_facts,
+                                    new_skills=cb["meta"].get("verified_skills") or [],
+                                    new_metrics=cb["meta"].get("verified_metrics") or [],
+                                )
+                                patch = {}
+                                if new_title.strip():
+                                    patch["title"] = new_title.strip()
+                                if new_period.strip():
+                                    patch["period"] = new_period.strip()
+                                if patch:
+                                    update_card_frontmatter(ca["file_path"], patch)
+                                Path(cb["file_path"]).unlink(missing_ok=True)
+                                st.success(f"已将「{sec_title}」无损合并至「{patch.get('title') or ca['meta'].get('title')}」！")
+                                st.rerun()
 
 
 # ======================== 视图 C：全流程投递漏斗表 ========================
