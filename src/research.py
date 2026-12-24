@@ -1,0 +1,227 @@
+"""
+MicaCV | Step 2：三层公司与项目组情报尽调引擎（L1 / L2 / L3 + 确定性来源核验）
+AI PM 核心设计：
+1. 招聘本质还原：岗位背后是具体项目组缺人，因此将情报拆为 L1 公司使命文化 / L2 业务线近况 / L3 具体项目线索。
+2. 涉密与不确定性信任设计：L3 项目信息往往涉密或未公开，严禁模型凭记忆脑补，必须标出
+   `[🔒 L3具体项目未公开/可能涉密]` 并自动转化为高情商的「面试反问问题」。
+3. 跨厂商大小模型路由：用极速低价的 `gemini-lite` ($0.10/1M) 做 JD 结构化解析与检索规划，
+   用中文综合能力强的 `deepseek-chat` 做多源情报融合与策略提炼。
+"""
+
+import json
+import re
+from datetime import datetime
+from ddgs import DDGS
+from src.llm_client import call_llm
+
+# 匹配包含具体数字/时间线/产品发布/规模声明的事实句，要求附带 URL + 年份
+FACTUAL_CLAIM_PATTERN = re.compile(
+    r"(?:\d+(?:\.\d+)?\s*(?:%|％|亿|万|千|家|款|个|名|年|月|人|倍|元|美元|港币|HKD|\+))"
+)
+URL_PATTERN = re.compile(r"https?://[^\s\)\]>\"']+")
+YEAR_PATTERN = re.compile(r"\b20\d{2}\b")
+FLAG_TAG = " **[⚠️待核验:缺来源或年份]**"
+
+
+def web_search(query: str, max_results: int = 4) -> dict:
+    """免费公开网页检索（DuckDuckGo / ddgs），失败时诚实降级不编造。"""
+    try:
+        with DDGS() as ddgs:
+            raw = list(ddgs.text(query, max_results=max_results))
+        results = [
+            {
+                "title": item.get("title", ""),
+                "url": item.get("href", ""),
+                "snippet": item.get("body", ""),
+            }
+            for item in raw
+            if item.get("href")
+        ]
+        if not results:
+            return {
+                "status": "empty",
+                "query": query,
+                "results": [],
+                "message": "公开网络未检索到相关公开资料，严禁模型脑补。",
+            }
+        return {"status": "ok", "query": query, "results": results}
+    except Exception as e:
+        return {
+            "status": "api_unavailable",
+            "query": query,
+            "results": [],
+            "error": f"{type(e).__name__}: {e}",
+            "message": "公开网页检索接口当前限流或异常，建议稍后重试（严禁凭记忆编造）。",
+        }
+
+
+def plan_jd_research(jd_text: str, user_focus: str = "", provider: str = "gemini-lite") -> tuple[dict, dict]:
+    """
+    阶段 2A（Planner 小模型）：解析任意中英文 JD，提炼招聘意图并生成 L1/L2/L3 检索词。
+    """
+    current_year = datetime.now().year
+    focus_note = f"\n用户特别关注点：{user_focus}" if user_focus else ""
+    prompt = f"""你是资深求职情报分析 Planner。请解析下方岗位 JD（可能是中文或英文），提取关键信息并设计 3 条高精准搜索词，用于调研该岗位背后的三层背景：
+- L1：公司使命、核心价值观与用人文化
+- L2：该部门/事业群在 {current_year - 1}-{current_year} 年的公开业务动态、新产品或 AI 战略
+- L3：该岗位对应的具体项目组线索、近期面经或团队业务场景
+
+只输出合法 JSON 对象，不要包含额外说明：
+{{
+  "company": "公司名",
+  "department": "部门或事业群（没写则填未知）",
+  "role_title": "岗位名称",
+  "location": "地点（没写则填未知）",
+  "language": "ZH 或 EN",
+  "core_requirements": ["核心硬要求1", "核心硬要求2", "核心硬要求3"],
+  "hidden_project_clues": ["从JD字里行间推断出该团队可能在做的方向线索1", "线索2"],
+  "search_queries": {{
+    "L1_culture": "用于搜L1公司使命与文化的简短精准关键词",
+    "L2_department": "用于搜L2部门近期产品与AI动态的关键词（带年份）",
+    "L3_project_and_interview": "用于搜L3具体团队项目或近期面经的关键词"
+  }}
+}}
+{focus_note}
+
+【原始 JD】
+{jd_text}
+"""
+    res = call_llm(
+        prompt=prompt,
+        system_prompt="你是精准的 JD 解析与检索规划引擎，只输出严格 JSON。",
+        provider=provider,
+        temperature=0.1,
+    )
+    match = re.search(r"\{.*\}", res["text"], re.S)
+    if not match:
+        raise ValueError(f"Planner 未输出合法 JSON，原始返回：\n{res['text'][:400]}")
+    plan = json.loads(match.group())
+    stats = {k: v for k, v in res.items() if k != "text"}
+    return plan, stats
+
+
+def verify_intel_citations(report_text: str) -> dict:
+    """
+    阶段 2D（确定性规则校验器，0 LLM 调用）：
+    1. 核查报告中的具体事实/数据声明是否同时包含来源 URL 和年份；
+    2. 检查是否对 L3 未知/涉密项目做了诚实披露标记。
+    """
+    checked_lines = []
+    total_claims = 0
+    verified_claims = 0
+    flagged_claims = []
+
+    in_questions_section = False
+    for line in report_text.splitlines():
+        stripped = line.strip()
+        if "面试反问" in stripped or "团队隐性偏好" in stripped:
+            in_questions_section = True
+        if not stripped or in_questions_section or stripped.startswith("#"):
+            checked_lines.append(line)
+            continue
+
+        # 跳过已显式声明涉密/无公开数据的行
+        if "🔒" in stripped or "暂无公开" in stripped or "未公开" in stripped:
+            checked_lines.append(line)
+            continue
+
+        if FACTUAL_CLAIM_PATTERN.search(stripped):
+            total_claims += 1
+            has_url = bool(URL_PATTERN.search(stripped))
+            has_year = bool(YEAR_PATTERN.search(stripped))
+            if has_url and has_year:
+                verified_claims += 1
+                checked_lines.append(line)
+            else:
+                flagged_claims.append(stripped)
+                checked_lines.append(line + FLAG_TAG)
+        else:
+            checked_lines.append(line)
+
+    rate = round((verified_claims / total_claims) * 100, 1) if total_claims > 0 else 100.0
+    has_l3_honest_disclosure = ("🔒" in report_text) or ("未公开" in report_text) or ("可能涉密" in report_text)
+    return {
+        "total_factual_claims": total_claims,
+        "verified_claims": verified_claims,
+        "verifiability_rate_pct": rate,
+        "has_l3_honest_disclosure": has_l3_honest_disclosure,
+        "flagged_claims": flagged_claims,
+        "checked_report": "\n".join(checked_lines),
+    }
+
+
+def run_company_research(
+    jd_text: str,
+    user_focus: str = "",
+    planner_provider: str = "gemini-lite",
+    synthesizer_provider: str = "deepseek",
+    interactive: bool = False,
+) -> dict:
+    """执行完整 Step 2 三层情报尽调流水线。"""
+    # 1. Planner 拆解 JD 与检索计划
+    plan, p_stats = plan_jd_research(jd_text, user_focus=user_focus, provider=planner_provider)
+    queries = plan.get("search_queries", {})
+
+    if interactive:
+        print("\n📋 [Planner] 生成的三层情报检索计划：")
+        for layer, q in queries.items():
+            print(f"  - {layer}: {q}")
+        extra = input("\n✋ [计划确认] 直接回车开搜；或输入你想追加检索的重点（如“转正率 团队氛围”）：").strip()
+        if extra:
+            queries["user_extra"] = f"{plan.get('company', '')} {plan.get('department', '')} {extra}"
+
+    # 2. Researcher 联网实查（L1 / L2 / L3）
+    evidence = {}
+    for layer, q in queries.items():
+        if q:
+            evidence[layer] = web_search(q, max_results=4)
+
+    # 3. Synthesizer 综合输出三层情报简报
+    synth_prompt = f"""你是 MicaCV 投前情报分析师。请严格基于下方的【JD 解析结果】和【实时联网检索素材】，生成一份「三层公司与项目组情报简报」，帮助求职者判断该岗位值不值得投、以及简历该往哪个方向发力。
+
+【核心红线（必须严格遵守）】
+1. **来源与年份强制标注**：凡是引用了公开事实、业务数据、产品动态，必须在同一行末尾附带素材中的真实链接与年份，格式：(来源: https://xxx, 2025)。
+2. **绝不捏造 L3 保密项目**：如果联网素材中没有确凿披露该岗位对应的具体内部项目名称或保密细节，**严禁靠记忆瞎编**！必须明确标注 `**[🔒 L3具体项目未公开/可能涉密]**`，只列出从 JD 字面提取的合理方向推断（并标明“基于JD推断，非公开实锤”）。
+3. **接口异常诚实披露**：如果某层搜索返回 `empty` 或 `api_unavailable`，必须如实写明“该层公开资料不足/接口受限，建议人工补充或稍后重试”。
+
+请严格按以下 5 个板块输出 Markdown：
+### 一、L1 公司使命与用人文化
+### 二、L2 部门/业务线近期动态（2025-2026）
+### 三、L3 具体项目组线索与涉密留白披露
+### 四、面试反问弹药清单（把 L3 未知缺口转化为 3 个高情商反问问题）
+### 五、给 Step 4 简历定制的「团队隐性偏好指南」（3 条可落地建议）
+
+【JD 解析结果】
+{json.dumps(plan, ensure_ascii=False, indent=2)}
+
+【实时联网检索素材】
+{json.dumps(evidence, ensure_ascii=False, indent=2)}
+"""
+    s_res = call_llm(
+        prompt=synth_prompt,
+        system_prompt="你是严谨的求职情报分析师，坚持证据优先、涉密诚实留白、绝不编造内部信息。",
+        provider=synthesizer_provider,
+        temperature=0.2,
+    )
+    s_stats = {k: v for k, v in s_res.items() if k != "text"}
+
+    # 4. 确定性规则核验
+    audit = verify_intel_citations(s_res["text"])
+
+    total_cost = round(p_stats["cost_usd"] + s_stats["cost_usd"], 6)
+    total_tokens = p_stats["total_tokens"] + s_stats["total_tokens"]
+    total_latency = round(p_stats["latency_sec"] + s_stats["latency_sec"], 2)
+
+    return {
+        "plan": plan,
+        "evidence": evidence,
+        "report_md": audit["checked_report"],
+        "audit": {k: v for k, v in audit.items() if k != "checked_report"},
+        "routing_stats": {
+            "planner": p_stats,
+            "synthesizer": s_stats,
+            "total_tokens": total_tokens,
+            "total_cost_usd": total_cost,
+            "total_latency_sec": total_latency,
+        },
+    }
