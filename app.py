@@ -1002,26 +1002,37 @@ if st.session_state["view_mode"] == "agent":
                                         "ab": reg_ab,
                                         "judge_model": reg_ab["stats"]["model"],
                                     }
-                                    # Smart Default：仅当 V2 反幻觉通过且盲测不输给 V1 时自动采用 V2；否则自动保留 V1 防退化！
-                                    use_v2 = ref["anti_hallucination_audit"]["zero_hallucination_pass"] and (reg_ab["winner"] != "original")
+                                    # Smart Default：仅当 V2 反幻觉通过且盲测不输给 V1 时自动采用 V2；否则自动回退保留 V1 并明确告知用户！
+                                    v2_hall_ok = ref["anti_hallucination_audit"]["zero_hallucination_pass"]
+                                    use_v2 = v2_hall_ok and (reg_ab["winner"] != "original")
                                     if use_v2:
                                         st.session_state["edited_resume_md"] = v2_full
                                         st.session_state["active_resume_ver"] = "V2"
                                         st.session_state["tailor_result"]["anti_hallucination_audit"] = ref["anti_hallucination_audit"]
+                                        st.session_state["refine_meta"]["auto_rollback_reason"] = ""
                                         md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
                                         md_path.write_text(v2_full, encoding="utf-8")
                                     else:
+                                        reason = (
+                                            "V2 触发确定性反幻觉拦截（出现事实库外数字或技能）"
+                                            if not v2_hall_ok
+                                            else "跨模型防退化盲测判定 V1 初稿整体优于 V2"
+                                        )
                                         st.session_state["edited_resume_md"] = st.session_state["v1_resume_md"]
                                         st.session_state["active_resume_ver"] = "V1"
+                                        st.session_state["refine_meta"]["auto_rollback_reason"] = reason
                                     st.rerun()
                         else:
                             rm = st.session_state["refine_meta"]
                             reg_winner = rm["ab"]["winner"]
-                            auto_picked = "V2" if (rm["audit"]["zero_hallucination_pass"] and reg_winner != "original") else "V1"
+                            rollback_reason = rm.get("auto_rollback_reason", "")
+                            auto_picked = "V1" if rollback_reason else "V2"
+                            if rollback_reason:
+                                st.warning(f"已自动为你回退并保留 V1 初稿（原因：{rollback_reason}）。如仍想查看对比，可在下方手动切换 V2。")
                             verdict_zh = (
                                 "V2 精修版胜出（已自动采用 V2）" if (reg_winner == "tailored" and auto_picked == "V2")
                                 else ("V1 / V2 持平（已自动采用 V2）" if (reg_winner == "tie" and auto_picked == "V2")
-                                      else "V2 存在退化或反幻觉告警（已自动保留 V1）")
+                                      else f"已自动回退保留 V1（{rollback_reason}）")
                             )
                             cls_bar = "status-pass" if (rm["audit"]["zero_hallucination_pass"] and reg_winner != "original") else "status-warn"
                             audit_str = (
