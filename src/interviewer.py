@@ -85,7 +85,7 @@ def generate_gap_questions(
   {{
     "qid": "Q1",
     "gap_type": "metric_gap | domain_gap | context_gap",
-    "target_card_id": "对应卡片的 id；若属于个人行业兴趣/通用背景则填 domain_profile",
+    "target_card_id": "优先填写入选事实库卡片中完全一致的 id（直接追加回该老卡片，不新建碎文件）；仅当属于跨经历的个人行业兴趣/通用AI实践时填 domain_profile",
     "question": "向用户提问的具体问题",
     "example_answer": "简短的真实填写示例（提醒用户按自己真实情况填，没有可留空）"
   }}
@@ -148,17 +148,64 @@ def export_gap_form_md(questions: list[dict], jd_profile: dict, out_path: Path) 
     return out_path
 
 
+def resolve_target_card(target_id: str, cards: list[dict]) -> dict | None:
+    """
+    将采访题的 target_card_id 精准映射到事实库中已有的老卡片文件（支持精确 id、前缀与标题模糊匹配），
+    避免因模型 id 写法微差而误建新文件或错放进通用卡。
+    """
+    tid = str(target_id or "").strip()
+    if not tid or tid.lower() in {"domain_profile", "exp_00_domain_profile", "general", "profile"}:
+        return None
+    card_map = {c["meta"]["id"]: c for c in cards}
+    if tid in card_map:
+        return card_map[tid]
+    tid_low = tid.lower()
+    for c in cards:
+        cid = str(c["meta"].get("id", "")).lower()
+        title = str(c["meta"].get("title", "")).lower()
+        if cid.startswith(tid_low) or tid_low in cid or (title and (tid_low in title or title in tid_low)):
+            if c["meta"].get("category") != "domain_profile":
+                return c
+    return None
+
+
+def _append_line_under_supplement(raw_text: str, line: str) -> str:
+    """在老卡片的 `## 人工补充细节` 小节下原位追加一行（不破坏原结构，不新建文件）。"""
+    marker = "## 人工补充细节"
+    if marker in raw_text:
+        return raw_text.rstrip() + f"\n{line}\n"
+    return raw_text.rstrip() + f"\n\n{marker}\n{line}\n"
+
+
+def _sync_verified_metrics(card_path: Path, new_metrics: list[str]):
+    """将补充回答中的新数字无损合并进该卡片 YAML 的 verified_metrics。"""
+    if not new_metrics or not card_path.exists():
+        return
+    raw = card_path.read_text(encoding="utf-8")
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n", raw, re.S)
+    if not m:
+        return
+    meta = yaml.safe_load(m.group(1)) or {}
+    merged = list(meta.get("verified_metrics") or [])
+    changed = False
+    for nm in new_metrics:
+        if nm not in merged:
+            merged.append(nm)
+            changed = True
+    if changed:
+        update_card_frontmatter(str(card_path), {"verified_metrics": merged})
+
+
 def apply_gap_answers_to_vault(
     answers: list[dict],
     cards: list[dict],
     vault_dir: Path,
 ) -> list[str]:
     """
-    将用户在特定区域填写的真实补充信息，自动回写至对应的本地事实库 Markdown 卡片：
-    - 若对应具体经历卡片：追加至 `## 人工补充细节` 并自动提取新数字并入 YAML `verified_metrics`；
-    - 若对应 `domain_profile`（行业兴趣/垂直背景）：自动创建/追加至 `exp_00_domain_profile.md`。
+    将用户填写的真实补充信息原位合并回对应的老卡片文件（绝不每次新建零散文件，且自动去重）：
+    - 若对应已有实习/项目/教育卡片：直接追加到该老文件的 `## 人工补充细节`，并同步 `verified_metrics`；
+    - 若属于跨经历的通用行业兴趣/AI 实践：始终统一归档进唯一的 `exp_00_domain_profile.md` 并同步指标。
     """
-    card_map = {c["meta"]["id"]: c for c in cards}
     updated_files = []
 
     for item in answers:
@@ -167,28 +214,25 @@ def apply_gap_answers_to_vault(
             continue
         target_id = item.get("target_card_id", "domain_profile")
         new_metrics = METRIC_EXTRACT_RE.findall(ans_text)
+        target_card = resolve_target_card(target_id, cards)
 
-        if target_id in card_map:
-            card = card_map[target_id]
-            p = Path(card["file_path"])
+        if target_card is not None:
+            p = Path(target_card["file_path"])
             raw = p.read_text(encoding="utf-8")
-            addition = f"\n- [主动采访补充 · {item.get('qid', '')}] {ans_text}\n"
-            p.write_text(raw.rstrip() + addition, encoding="utf-8")
-
-            if new_metrics:
-                merged = list(card["meta"].get("verified_metrics") or [])
-                for nm in new_metrics:
-                    if nm not in merged:
-                        merged.append(nm)
-                update_card_frontmatter(str(p), {"verified_metrics": merged})
-            updated_files.append(str(p))
+            if ans_text not in raw:
+                line = f"- [补充 · {item.get('qid', '')}] {ans_text}"
+                p.write_text(_append_line_under_supplement(raw, line), encoding="utf-8")
+                updated_files.append(str(p))
+            _sync_verified_metrics(p, new_metrics)
         else:
-            # 写入通用垂直背景/行业兴趣事实卡片（如游戏体验/SSV社会价值关注点）
+            # 跨经历通用背景/行业洞察：始终只复用唯一的 exp_00_domain_profile.md，绝不扩散碎文件
             profile_path = vault_dir / "exp_00_domain_profile.md"
+            q_label = str(item.get("question", "")).strip()[:28]
+            line = f"- [{q_label}] {ans_text}"
             if not profile_path.exists():
                 fm = {
                     "id": "exp_00_domain_profile",
-                    "title": "个人垂直领域深度体验与行业洞察（主动采访沉淀）",
+                    "title": "个人垂直领域深度体验与行业洞察（长期沉淀总卡）",
                     "category": "domain_profile",
                     "org": "个人真实积累",
                     "role": "深度用户 / 行业观察者",
@@ -203,19 +247,19 @@ def apply_gap_answers_to_vault(
                 profile_path.write_text(
                     f"---\n{yaml_block}\n---\n\n"
                     f"# 个人垂直领域深度体验与行业洞察\n\n"
-                    f"## 原始事实记录（Truth Ledger — 由用户主动采访亲口确认）\n"
-                    f"- [{item.get('question', '')[:30]}] {ans_text}\n",
+                    f"## 原始事实记录（Truth Ledger — 唯一通用背景总卡，持续原位追加）\n"
+                    f"{line}\n",
                     encoding="utf-8",
                 )
+                updated_files.append(str(profile_path))
             else:
                 raw = profile_path.read_text(encoding="utf-8")
-                profile_path.write_text(
-                    raw.rstrip() + f"\n- [{item.get('question', '')[:30]}] {ans_text}\n",
-                    encoding="utf-8",
-                )
-            updated_files.append(str(profile_path))
+                if ans_text not in raw:
+                    profile_path.write_text(raw.rstrip() + f"\n{line}\n", encoding="utf-8")
+                    updated_files.append(str(profile_path))
+                _sync_verified_metrics(profile_path, new_metrics)
 
-    return updated_files
+    return list(dict.fromkeys(updated_files))
 
 
 def parse_filled_gap_form(form_path: Path) -> list[dict]:

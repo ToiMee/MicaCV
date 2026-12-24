@@ -18,8 +18,10 @@ import yaml
 from src.evaluator import critique_resume, pairwise_ab_eval
 from src.ingest import load_resume_text, merge_into_existing_card, parse_and_merge_resume_to_vault
 from src.interviewer import (
+    METRIC_EXTRACT_RE,
     apply_gap_answers_to_vault,
     generate_gap_questions,
+    resolve_target_card,
 )
 from src.llm_client import _get_api_key, extract_jd_from_images
 from src.pdf_exporter import clean_resume_md_for_export, export_resume_pdf, render_resume_html
@@ -572,6 +574,7 @@ def _worker_stage2(
     selected_ids: list,
     answers_payload: list,
     gap_answers: dict,
+    save_gap_to_vault: bool,
     cards: list,
     vault_dir: Path,
     out_dir: Path,
@@ -581,15 +584,35 @@ def _worker_stage2(
     auto_gen_provider = "deepseek" if lang == "ZH" else "gemini"
     auto_judge_provider = "gemini" if auto_gen_provider == "deepseek" else "deepseek"
 
-    updated = apply_gap_answers_to_vault(answers_payload, cards, vault_dir)
-    if updated:
-        job["logs"].append(f"01 · 已将真实补充自动沉淀至 {len(updated)} 张本地事实库卡片。")
+    ephemeral_cards = []
+    if save_gap_to_vault:
+        updated = apply_gap_answers_to_vault(answers_payload, cards, vault_dir)
+        if updated:
+            job["logs"].append(f"01 · 已将真实补充原位追加回 {len(updated)} 张老卡片（去重合并，未新建碎文件）。")
+    else:
+        non_empty = [a for a in answers_payload if str(a.get("answer", "")).strip()]
+        if non_empty:
+            lines = [f"- [{a.get('question', '')[:28]}] {a['answer'].strip()}" for a in non_empty]
+            ephemeral_metrics = []
+            for a in non_empty:
+                ephemeral_metrics.extend(METRIC_EXTRACT_RE.findall(str(a["answer"])))
+            ephemeral_cards.append({
+                "meta": {
+                    "id": "ephemeral_gap_note",
+                    "title": "本次投递临时补充事实（不写入本地事实库）",
+                    "category": "domain_profile",
+                    "verified_skills": [],
+                    "verified_metrics": list(dict.fromkeys(ephemeral_metrics)),
+                },
+                "body": "\n".join(lines),
+            })
+            job["logs"].append("01 · 本次补充仅用于当前简历生成，未改动本地事实库。")
 
     fresh_cards = load_vault_cards(vault_dir)
     cmap = {c["meta"]["id"]: c for c in fresh_cards}
     edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
     domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
-    chosen = [cmap[cid] for cid in selected_ids if cid in cmap] + domain_cards
+    chosen = [cmap[cid] for cid in selected_ids if cid in cmap] + domain_cards + ephemeral_cards
 
     job["logs"].append(f"02 · 正在生成 {lang} 三支柱 Profile 与零幻觉 Markdown 简历，并执行反幻觉校验...")
     tres = tailor_resume_md(
@@ -1237,8 +1260,14 @@ if st.session_state["view_mode"] == "agent":
                     saved_gap_map = st.session_state.get("gap_answers") or {}
                     for q in st.session_state["gap_questions"]:
                         qid = q["qid"]
+                        matched_card = resolve_target_card(q.get("target_card_id", ""), cards)
+                        dest_hint = (
+                            f"追加至已有卡片：{matched_card['meta'].get('title')}"
+                            if matched_card
+                            else "追加至唯一的「个人背景总卡」（不新建碎文件）"
+                        )
                         st.markdown(f"**{qid}** · {q['question']}")
-                        st.caption(f"参考：{q['example_answer']}")
+                        st.caption(f"参考：{q['example_answer']} ｜ {dest_hint}")
                         ans = st.text_area(
                             "你的真实补充（留空即跳过）",
                             value=saved_gap_map.get(qid, ""),
@@ -1253,6 +1282,11 @@ if st.session_state["view_mode"] == "agent":
                             "answer": ans,
                         })
                     st.session_state["gap_answers"] = saved_gap_map
+                    save_gap_to_vault = st.checkbox(
+                        "将补充内容原位沉淀回对应老卡片（自动去重、不新建零散文件；取消则仅用于本次简历）",
+                        value=True,
+                        key=f"save_gap_vault_{st.session_state['job_id']}",
+                    )
 
                 st.divider()
                 p_c1, p_c2, p_c3 = st.columns([1.45, 1.35, 1.5])
@@ -1295,6 +1329,7 @@ if st.session_state["view_mode"] == "agent":
                                 "selected_ids": list(st.session_state["selected_ids"]),
                                 "answers_payload": answers_payload,
                                 "gap_answers": dict(st.session_state.get("gap_answers") or {}),
+                                "save_gap_to_vault": save_gap_to_vault,
                                 "cards": cards,
                                 "vault_dir": vault_dir,
                                 "out_dir": out_dir,
