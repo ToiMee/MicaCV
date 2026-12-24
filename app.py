@@ -6,6 +6,8 @@ MicaCV | Local-First Progressive AI Job Copilot Canvas
 import csv
 import json
 import re
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
@@ -401,19 +403,364 @@ SESSION_PERSIST_KEYS = [
 ]
 
 
-def _save_session_snapshot(o_dir: Path):
-    """每次完成关键节点后，自动将完整任务画布状态留档至本地 _sessions/，刷新或重启不丢失！"""
-    job_id = st.session_state.get("job_id")
-    if not job_id or st.session_state.get("flow_stage", 0) == 0:
+def _write_session_snapshot_dict(o_dir: Path, snap: dict):
+    """线程安全地将任务画布快照写入本地 _sessions/ 目录。"""
+    job_id = snap.get("job_id")
+    if not job_id or snap.get("flow_stage", 0) == 0:
         return
     sess_dir = o_dir / "_sessions"
     sess_dir.mkdir(parents=True, exist_ok=True)
-    snap = {k: st.session_state.get(k) for k in SESSION_PERSIST_KEYS}
-    snap["saved_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    payload = {k: snap.get(k) for k in SESSION_PERSIST_KEYS}
+    payload["saved_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     (sess_dir / f"{job_id}.json").write_text(
-        json.dumps(snap, ensure_ascii=False, indent=2, default=str),
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
     )
+
+
+def _save_session_snapshot(o_dir: Path):
+    """每次完成关键节点后，自动将完整任务画布状态留档至本地 _sessions/，刷新或重启不丢失！"""
+    snap = {k: st.session_state.get(k) for k in SESSION_PERSIST_KEYS}
+    _write_session_snapshot_dict(o_dir, snap)
+
+
+@st.cache_resource
+def _get_bg_store() -> dict:
+    """进程级后台任务存储：跨页面切换（投递漏斗/事实库）和 F5 刷新均不中断正在运行的流水线。"""
+    return {"job": None, "lock": threading.Lock()}
+
+
+def _start_bg_job(kind: str, title: str, worker_fn, kwargs: dict):
+    store = _get_bg_store()
+    job = {
+        "kind": kind,
+        "title": title,
+        "status": "running",  # running | done | error
+        "logs": [],
+        "started_at": time.time(),
+        "result": None,
+        "error": None,
+        "applied": False,
+    }
+    store["job"] = job
+
+    def _runner():
+        try:
+            res = worker_fn(job, store["lock"], **kwargs)
+            job["result"] = res
+            job["status"] = "done"
+        except Exception as exc:
+            job["error"] = f"{type(exc).__name__}: {exc}"
+            job["status"] = "error"
+
+    threading.Thread(target=_runner, daemon=True).start()
+
+
+def _apply_bg_job_if_done() -> bool:
+    """若后台任务已完成，立即将结果回填至当前画布状态并返回 True。"""
+    store = _get_bg_store()
+    job = store.get("job")
+    if job and job.get("status") == "done" and not job.get("applied"):
+        for k in list(st.session_state.keys()):
+            if str(k).startswith(("node05_editor_", "ans_")):
+                del st.session_state[k]
+        for k, v in (job.get("result") or {}).items():
+            st.session_state[k] = v
+        job["applied"] = True
+        store["job"] = None
+        return True
+    return False
+
+
+def _worker_stage0(
+    job: dict,
+    lock: threading.Lock,
+    *,
+    comp_name: str,
+    jd_text: str,
+    user_focus: str,
+    platform: str,
+    source_url: str,
+    target_lang: str,
+    cards: list,
+    out_dir: Path,
+    base_snap: dict,
+) -> dict:
+    jd_with_company = f"目标公司：{comp_name}\n\n{jd_text.strip()}"
+    job["logs"].append(f"01 · 正在针对「{comp_name}」解析 JD 并联网核验三层公开情报...")
+    intel_res = run_company_research(
+        jd_text=jd_with_company,
+        user_focus=user_focus,
+        platform=platform,
+        planner_provider="gemini-lite",
+        synthesizer_provider="deepseek",
+    )
+    intel_res["plan"]["company"] = comp_name
+    job_id = _make_auto_job_id(comp_name, intel_res["plan"].get("role_title", ""))
+    (out_dir / f"{job_id}_intel.md").write_text(intel_res["report_md"], encoding="utf-8")
+
+    job["logs"].append(
+        f"02 · 自动定岗完成（`{intel_res['plan'].get('role_key')}` × `{intel_res['plan'].get('domain_focus')}`），"
+        f"正在对 {len(cards)} 张本地卡片做相关性分层评分..."
+    )
+    sel_res, sel_stats = score_and_tier_experiences(
+        cards=cards,
+        jd_text=jd_with_company,
+        intel_summary=intel_res["report_md"],
+        role_title=intel_res["plan"].get("role_title", ""),
+        provider="gemini-lite",
+    )
+    sel_model = sel_stats["model"] + (" (容灾)" if sel_stats.get("fallback_used") else "")
+    selected_ids = [c["id"] for c in sel_res["candidates"] if c["selected"]]
+
+    job["logs"].append("03 · 正在对照三支柱 Profile 识别事实缺口，生成针对性采访问题...")
+    cmap = {c["meta"]["id"]: c for c in cards}
+    init_cards = [cmap[cid] for cid in selected_ids if cid in cmap]
+    if not init_cards:
+        init_cards = [c for c in cards if c["meta"].get("category") != "education"][:2]
+    qs, gap_stats = generate_gap_questions(
+        selected_cards=init_cards,
+        jd_text=jd_with_company,
+        jd_profile=intel_res["plan"],
+        intel_summary=intel_res["report_md"],
+        provider="deepseek",
+    )
+    gap_model = gap_stats["model"] + (" (容灾)" if gap_stats.get("fallback_used") else "")
+
+    with lock:
+        _upsert_tracker(job_id, {
+            "company": comp_name,
+            "role": intel_res["plan"].get("role_title", ""),
+            "platform": platform,
+            "source_url": source_url.strip(),
+            "deadline": intel_res["plan"].get("deadline", "不确定截止日期"),
+            "location": intel_res["plan"].get("location", ""),
+            "language": target_lang,
+            "status": "已调研(待选经历)",
+            "funnel_notes": "已完成情报与初筛，等待确认经历",
+        })
+
+    updates = {
+        "flow_stage": 1,
+        "job_id": job_id,
+        "company_name": comp_name,
+        "jd_text": jd_text,
+        "intel_result": intel_res,
+        "jd_profile": intel_res["plan"],
+        "selection_result": sel_res,
+        "selection_model": sel_model,
+        "selected_ids": selected_ids,
+        "gap_questions": qs,
+        "gap_answers": {},
+        "gap_model": gap_model,
+    }
+    _write_session_snapshot_dict(out_dir, {**base_snap, **updates})
+    job["logs"].append("情报与经历初筛已完成，正在载入确认画布...")
+    return updates
+
+
+def _worker_stage2(
+    job: dict,
+    lock: threading.Lock,
+    *,
+    job_id: str,
+    jd_text: str,
+    intel_report_md: str,
+    role_key: str,
+    domain_focus: str,
+    lang: str,
+    selected_ids: list,
+    answers_payload: list,
+    gap_answers: dict,
+    cards: list,
+    vault_dir: Path,
+    out_dir: Path,
+    original_resume_text: str,
+    base_snap: dict,
+) -> dict:
+    auto_gen_provider = "deepseek" if lang == "ZH" else "gemini"
+    auto_judge_provider = "gemini" if auto_gen_provider == "deepseek" else "deepseek"
+
+    updated = apply_gap_answers_to_vault(answers_payload, cards, vault_dir)
+    if updated:
+        job["logs"].append(f"01 · 已将真实补充自动沉淀至 {len(updated)} 张本地事实库卡片。")
+
+    fresh_cards = load_vault_cards(vault_dir)
+    cmap = {c["meta"]["id"]: c for c in fresh_cards}
+    edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
+    domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
+    chosen = [cmap[cid] for cid in selected_ids if cid in cmap] + domain_cards
+
+    job["logs"].append(f"02 · 正在生成 {lang} 三支柱 Profile 与零幻觉 Markdown 简历，并执行反幻觉校验...")
+    tres = tailor_resume_md(
+        selected_cards=chosen,
+        education_cards=edu_cards,
+        jd_text=jd_text,
+        intel_summary=intel_report_md,
+        role_key=role_key,
+        domain_focus=domain_focus,
+        language=lang,
+        provider=auto_gen_provider,
+    )
+    md_path = out_dir / f"{job_id}_resume_{lang.lower()}.md"
+    md_path.write_text(tres["full_md"], encoding="utf-8")
+
+    job["logs"].append("03 · 正在切换异构裁判模型执行 15 秒 HR 速扫与 Mentor 3 追问预测...")
+    clean_body = clean_resume_md_for_export(tres["full_md"])
+    cres = critique_resume(clean_body, jd_text, judge_provider=auto_judge_provider)
+    ab = None
+    if (original_resume_text or "").strip():
+        ab = pairwise_ab_eval(
+            original_resume_text,
+            clean_body,
+            jd_text,
+            judge_provider=auto_judge_provider,
+        )
+
+    audit = tres["anti_hallucination_audit"]
+    cr = cres["critique"]
+    with lock:
+        _upsert_tracker(job_id, {
+            "language": lang,
+            "status": "简历待确认(MD就绪)",
+            "resume_md_path": str(md_path.relative_to(ROOT_DIR)).replace("\\", "/"),
+            "funnel_notes": f"反幻觉={'PASS' if audit['zero_hallucination_pass'] else 'ALERT'} | HR15s={cr['hr_15s_verdict']}({cr['hr_15s_score_out_of_10']}/10)",
+        })
+
+    updates = {
+        "flow_stage": 2,
+        "selected_ids": selected_ids,
+        "gap_answers": gap_answers,
+        "tailor_result": tres,
+        "edited_resume_md": tres["full_md"],
+        "v1_resume_md": tres["full_md"],
+        "v2_resume_md": "",
+        "active_resume_ver": "V1",
+        "refine_done": False,
+        "refine_meta": None,
+        "last_saved_md_path": str(md_path.resolve()),
+        "critique_result": cres,
+        "ab_result": ab,
+    }
+    _write_session_snapshot_dict(out_dir, {**base_snap, **updates})
+    job["logs"].append("定制简历与独立评审已完成，正在载入审阅与预览区...")
+    return updates
+
+
+def _worker_refine(
+    job: dict,
+    lock: threading.Lock,
+    *,
+    job_id: str,
+    jd_text: str,
+    lang: str,
+    approved: list,
+    selected_ids: list,
+    v1_resume_md: str,
+    vault_dir: Path,
+    out_dir: Path,
+    tailor_result: dict,
+    base_snap: dict,
+) -> dict:
+    auto_gen_p = "deepseek" if lang == "ZH" else "gemini"
+    auto_judge_p = "gemini" if auto_gen_p == "deepseek" else "deepseek"
+    fresh_cards = load_vault_cards(vault_dir)
+    cmap = {c["meta"]["id"]: c for c in fresh_cards}
+    edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
+    domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
+    src_cards = edu_cards + [cmap[cid] for cid in selected_ids if cid in cmap] + domain_cards
+
+    v1_body, notes_tail = _split_resume_and_advisor_notes(v1_resume_md)
+    job["logs"].append("01 · 正在按批准的修改建议生成 V2 精修版并执行反幻觉核验...")
+    ref = refine_resume_with_critique(
+        v1_body_md=v1_body,
+        approved_fixes=approved,
+        source_cards=src_cards,
+        jd_text=jd_text,
+        language=lang,
+        provider=auto_gen_p,
+    )
+    v2_full = f"{ref['refined_body_md'].strip()}\n\n{notes_tail}" if notes_tail else ref["refined_body_md"].strip()
+
+    job["logs"].append("02 · 正在调用异构裁判模型执行 V1 vs V2 防退化盲测验收...")
+    v1_clean = clean_resume_md_for_export(v1_resume_md)
+    v2_clean = clean_resume_md_for_export(v2_full)
+    reg_ab = pairwise_ab_eval(
+        original_resume=v1_clean,
+        tailored_resume=v2_clean,
+        jd_text=jd_text,
+        judge_provider=auto_judge_p,
+    )
+
+    refine_meta = {
+        "model": ref["stats"]["model"],
+        "cost_usd": ref["stats"]["cost_usd"],
+        "audit": ref["anti_hallucination_audit"],
+        "ab": reg_ab,
+        "judge_model": reg_ab["stats"]["model"],
+    }
+    v2_hall_ok = ref["anti_hallucination_audit"]["zero_hallucination_pass"]
+    use_v2 = v2_hall_ok and (reg_ab["winner"] != "original")
+    new_tailor = dict(tailor_result)
+    saved_md_path = base_snap.get("last_saved_md_path", "")
+    if use_v2:
+        edited_md = v2_full
+        active_ver = "V2"
+        new_tailor["anti_hallucination_audit"] = ref["anti_hallucination_audit"]
+        refine_meta["auto_rollback_reason"] = ""
+        md_path = out_dir / f"{job_id}_resume_{lang.lower()}.md"
+        md_path.write_text(v2_full, encoding="utf-8")
+        saved_md_path = str(md_path.resolve())
+    else:
+        reason = (
+            "V2 触发确定性反幻觉拦截（出现事实库外数字或技能）"
+            if not v2_hall_ok
+            else "跨模型防退化盲测判定 V1 初稿整体优于 V2"
+        )
+        edited_md = v1_resume_md
+        active_ver = "V1"
+        refine_meta["auto_rollback_reason"] = reason
+
+    updates = {
+        "v2_resume_md": v2_full,
+        "refine_done": True,
+        "refine_meta": refine_meta,
+        "edited_resume_md": edited_md,
+        "active_resume_ver": active_ver,
+        "tailor_result": new_tailor,
+        "last_saved_md_path": saved_md_path,
+    }
+    _write_session_snapshot_dict(out_dir, {**base_snap, **updates})
+    job["logs"].append("V1/V2 精修与验收已完成，正在进入对比修改区...")
+    return updates
+
+
+@st.fragment(run_every=1.5)
+def _render_bg_job_panel():
+    """后台任务实时进度面板（局部自动刷新，切换去投递漏斗/事实库不中断后台执行）。"""
+    store = _get_bg_store()
+    cur = store.get("job")
+    if cur is None:
+        return
+    if cur["status"] == "done":
+        st.rerun(scope="app")
+    if cur["status"] == "running":
+        elapsed = int(time.time() - cur["started_at"])
+        with st.container(border=True):
+            st.markdown(
+                f'<div class="node-kicker">BACKGROUND RUNNING · 已用时 {elapsed}s</div>'
+                f'<div class="node-title">{cur["title"]}</div>',
+                unsafe_allow_html=True,
+            )
+            st.caption("后台持续运行中，你可以放心切换去查看「投递漏斗」或「事实库」，不会中断当前任务。")
+            for ln in cur["logs"]:
+                st.markdown(f"- {ln}")
+    elif cur["status"] == "error":
+        with st.container(border=True):
+            st.error(f"后台任务执行中断：{cur['error']}")
+            if st.button("清除提示并重试", key="clear_bg_err_btn"):
+                store["job"] = None
+                st.rerun(scope="app")
 
 
 def _list_session_snapshots(o_dir: Path) -> list[dict]:
@@ -530,6 +877,9 @@ def _reset_agent_flow():
 
 
 _init_state()
+_apply_bg_job_if_done()
+_cur_bg_job = _get_bg_store().get("job")
+_bg_running = bool(_cur_bg_job and _cur_bg_job.get("status") == "running")
 
 # ======================== 解析当前事实库路径 ========================
 vault_mode = st.session_state["vault_mode"]
@@ -561,7 +911,12 @@ tn_brand.markdown(
     '</div>',
     unsafe_allow_html=True,
 )
-if tn_agent.button("任务画布", type="primary" if st.session_state["view_mode"] == "agent" else "secondary", key="top_agent", width="stretch"):
+if tn_agent.button(
+    "任务画布 · 运行中" if _bg_running else "任务画布",
+    type="primary" if st.session_state["view_mode"] == "agent" else "secondary",
+    key="top_agent",
+    width="stretch",
+):
     st.session_state["view_mode"] = "agent"
     st.rerun()
 if tn_vault.button(f"事实库 · {len(cards)}", type="primary" if st.session_state["view_mode"] == "vault" else "secondary", key="top_vault", width="stretch"):
@@ -579,6 +934,10 @@ tn_status.markdown(
     unsafe_allow_html=True,
 )
 
+# 若有后台任务运行中且用户正在浏览事实库/投递漏斗，给一条不打扰的运行中提示条
+if _bg_running and st.session_state["view_mode"] != "agent":
+    st.info(f"后台正在执行：{_cur_bg_job['title']}（可放心继续浏览，完成后会自动保存；随时切回「任务画布」即可查看结果）")
+
 
 # ======================== 视图 A：主任务画布（渐进式自主 Agent 流） ========================
 if st.session_state["view_mode"] == "agent":
@@ -595,6 +954,10 @@ if st.session_state["view_mode"] == "agent":
         st.stop()
 
     stage = st.session_state["flow_stage"]
+
+    # 后台任务进度面板（若有任务在跑或出错，置顶显示并自动每 1.5s 局部刷新，不阻断页面切换）
+    if _cur_bg_job and _cur_bg_job.get("status") in ("running", "error"):
+        _render_bg_job_panel()
 
     # 历史任务留档恢复栏（解决 F5 刷新后丢失画布状态的问题，支持随时切回任意历史任务继续编辑）
     saved_sessions = _list_session_snapshots(out_dir)
@@ -719,76 +1082,35 @@ if st.session_state["view_mode"] == "agent":
                 placeholder="例如：转正率、是否偏落地、所在业务线近况...",
             )
             btn_col.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-            can_start = bool(st.session_state["company_name"].strip() and jd_val.strip())
-            start_btn = btn_col.button("启动 Agent →", type="primary", width="stretch", disabled=not can_start)
-            if not can_start:
+            can_start = bool(st.session_state["company_name"].strip() and jd_val.strip()) and not _bg_running
+            start_btn = btn_col.button(
+                "后台运行中..." if _bg_running else "启动 Agent →",
+                type="primary",
+                width="stretch",
+                disabled=not can_start,
+            )
+            if not _bg_running and not can_start:
                 st.caption("请先填写「公司名称」与「目标岗位 JD」后，即可启动 Agent。")
 
             if start_btn:
                 comp_name = st.session_state["company_name"].strip()
-                jd_with_company = f"目标公司：{comp_name}\n\n{jd_val.strip()}"
-                # 自动连跑阶段 1：三层情报尽调 -> 经历分层 -> 生成补充采访问题
-                with st.status("正在分析岗位情报、梳理经历与识别补充项...", expanded=True) as status:
-                    st.write(f"01 · 正在针对「{comp_name}」解析 JD 并联网核验三层公开情报...")
-                    intel_res = run_company_research(
-                        jd_text=jd_with_company,
-                        user_focus=st.session_state["user_focus"],
-                        platform=st.session_state["platform"],
-                        planner_provider="gemini-lite",
-                        synthesizer_provider="deepseek",
-                    )
-                    intel_res["plan"]["company"] = comp_name
-                    st.session_state["intel_result"] = intel_res
-                    st.session_state["jd_profile"] = intel_res["plan"]
-                    st.session_state["job_id"] = _make_auto_job_id(
-                        comp_name,
-                        intel_res["plan"].get("role_title", ""),
-                    )
-                    intel_path = out_dir / f"{st.session_state['job_id']}_intel.md"
-                    intel_path.write_text(intel_res["report_md"], encoding="utf-8")
-
-                    st.write(f"02 · 自动定岗完成（`{intel_res['plan'].get('role_key')}` × `{intel_res['plan'].get('domain_focus')}`），正在对 {len(cards)} 张本地卡片做防误选分层评分...")
-                    sel_res, sel_stats = score_and_tier_experiences(
-                        cards=cards,
-                        jd_text=jd_with_company,
-                        intel_summary=intel_res["report_md"],
-                        role_title=intel_res["plan"].get("role_title", ""),
-                        provider="gemini-lite",
-                    )
-                    st.session_state["selection_result"] = sel_res
-                    st.session_state["selection_model"] = sel_stats["model"] + (" (容灾)" if sel_stats.get("fallback_used") else "")
-                    st.session_state["selected_ids"] = [c["id"] for c in sel_res["candidates"] if c["selected"]]
-
-                    st.write("03 · 正在对照三支柱 Profile 识别事实缺口，生成针对性采访问题...")
-                    cmap = {c["meta"]["id"]: c for c in cards}
-                    init_cards = [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap]
-                    if not init_cards:
-                        init_cards = [c for c in cards if c["meta"].get("category") != "education"][:2]
-                    qs, gap_stats = generate_gap_questions(
-                        selected_cards=init_cards,
-                        jd_text=jd_with_company,
-                        jd_profile=intel_res["plan"],
-                        intel_summary=intel_res["report_md"],
-                        provider="deepseek",
-                    )
-                    st.session_state["gap_questions"] = qs
-                    st.session_state["gap_model"] = gap_stats["model"] + (" (容灾)" if gap_stats.get("fallback_used") else "")
-
-                    _upsert_tracker(st.session_state["job_id"], {
-                        "company": comp_name,
-                        "role": intel_res["plan"].get("role_title", ""),
+                base_snap = {k: st.session_state.get(k) for k in SESSION_PERSIST_KEYS}
+                _start_bg_job(
+                    kind="stage0",
+                    title=f"正在分析「{comp_name}」岗位情报、梳理经历与识别补充项...",
+                    worker_fn=_worker_stage0,
+                    kwargs={
+                        "comp_name": comp_name,
+                        "jd_text": jd_val.strip(),
+                        "user_focus": st.session_state["user_focus"],
                         "platform": st.session_state["platform"],
-                        "source_url": st.session_state["source_url"].strip(),
-                        "deadline": intel_res["plan"].get("deadline", "不确定截止日期"),
-                        "location": intel_res["plan"].get("location", ""),
-                        "language": st.session_state["target_lang"],
-                        "status": "已调研(待选经历)",
-                        "funnel_notes": "Agent 已自动完成情报与初筛，等待人工确认",
-                    })
-                    status.update(label="情报与经历初筛已完成，请确认以下内容", state="complete")
-
-                st.session_state["flow_stage"] = 1
-                _save_session_snapshot(out_dir)
+                        "source_url": st.session_state["source_url"],
+                        "target_lang": st.session_state["target_lang"],
+                        "cards": cards,
+                        "out_dir": out_dir,
+                        "base_snap": base_snap,
+                    },
+                )
                 st.rerun()
 
     # ---------- STAGE >= 1：节点 01（已完成情报，可折叠回溯） + 节点 02（HITL 确认点） ----------
@@ -949,68 +1271,37 @@ if st.session_state["view_mode"] == "agent":
                 auto_judge_provider = "gemini" if auto_gen_provider == "deepseek" else "deepseek"
 
                 p_c3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                if p_c3.button("确认并生成定制简历 →", type="primary", width="stretch"):
+                if p_c3.button(
+                    "后台生成中..." if _bg_running else "确认并生成定制简历 →",
+                    type="primary",
+                    width="stretch",
+                    disabled=_bg_running,
+                ):
                     if not st.session_state["selected_ids"]:
                         st.warning("请至少勾选 1 段经历再继续。")
                     else:
-                        with st.status("正在生成定制简历并完成独立评审...", expanded=True) as status:
-                            updated = apply_gap_answers_to_vault(answers_payload, cards, vault_dir)
-                            if updated:
-                                st.write(f"已将真实补充自动回写进 {len(updated)} 张本地事实库卡片。")
-
-                            fresh_cards = load_vault_cards(vault_dir)
-                            cmap = {c["meta"]["id"]: c for c in fresh_cards}
-                            edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
-                            domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
-                            chosen = [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap] + domain_cards
-
-                            st.write(f"03 · 正在按自动路由生成 {lang} 三支柱 Profile 与零幻觉 Markdown 简历，并执行确定性反幻觉 Diff 校验...")
-                            tres = tailor_resume_md(
-                                selected_cards=chosen,
-                                education_cards=edu_cards,
-                                jd_text=st.session_state["jd_text"],
-                                intel_summary=ir["report_md"],
-                                role_key=role_key,
-                                domain_focus=domain_focus,
-                                language=lang,
-                                provider=auto_gen_provider,
-                            )
-                            st.session_state["tailor_result"] = tres
-                            st.session_state["edited_resume_md"] = tres["full_md"]
-                            st.session_state["v1_resume_md"] = tres["full_md"]
-                            st.session_state["v2_resume_md"] = ""
-                            st.session_state["active_resume_ver"] = "V1"
-                            st.session_state["refine_done"] = False
-                            st.session_state["refine_meta"] = None
-                            md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
-                            md_path.write_text(tres["full_md"], encoding="utf-8")
-                            st.session_state["last_saved_md_path"] = str(md_path.resolve())
-
-                            st.write("04 · 正在切换异构裁判模型执行 15 秒 HR 速扫与 Mentor 3 追问预测...")
-                            clean_body = clean_resume_md_for_export(tres["full_md"])
-                            cres = critique_resume(clean_body, st.session_state["jd_text"], judge_provider=auto_judge_provider)
-                            st.session_state["critique_result"] = cres
-                            if st.session_state["original_resume_text"].strip():
-                                ab = pairwise_ab_eval(
-                                    st.session_state["original_resume_text"],
-                                    clean_body,
-                                    st.session_state["jd_text"],
-                                    judge_provider=auto_judge_provider,
-                                )
-                                st.session_state["ab_result"] = ab
-
-                            audit = tres["anti_hallucination_audit"]
-                            cr = cres["critique"]
-                            _upsert_tracker(st.session_state["job_id"], {
-                                "language": lang,
-                                "status": "简历待确认(MD就绪)",
-                                "resume_md_path": str(md_path.relative_to(ROOT_DIR)).replace("\\", "/"),
-                                "funnel_notes": f"反幻觉={'PASS' if audit['zero_hallucination_pass'] else 'ALERT'} | HR15s={cr['hr_15s_verdict']}({cr['hr_15s_score_out_of_10']}/10)",
-                            })
-                            status.update(label="定制简历与独立评审已完成，请在下方审阅并导出", state="complete")
-
-                        st.session_state["flow_stage"] = 2
-                        _save_session_snapshot(out_dir)
+                        base_snap = {k: st.session_state.get(k) for k in SESSION_PERSIST_KEYS}
+                        _start_bg_job(
+                            kind="stage2",
+                            title=f"正在为「{prof.get('company', '')}」生成定制简历并完成独立评审...",
+                            worker_fn=_worker_stage2,
+                            kwargs={
+                                "job_id": st.session_state["job_id"],
+                                "jd_text": st.session_state["jd_text"],
+                                "intel_report_md": ir["report_md"],
+                                "role_key": role_key,
+                                "domain_focus": domain_focus,
+                                "lang": lang,
+                                "selected_ids": list(st.session_state["selected_ids"]),
+                                "answers_payload": answers_payload,
+                                "gap_answers": dict(st.session_state.get("gap_answers") or {}),
+                                "cards": cards,
+                                "vault_dir": vault_dir,
+                                "out_dir": out_dir,
+                                "original_resume_text": st.session_state.get("original_resume_text", ""),
+                                "base_snap": base_snap,
+                            },
+                        )
                         st.rerun()
         else:
             # Stage == 2：节点 02 收纳为可回溯历史块，明确标出选品与采访执行模型
@@ -1089,67 +1380,33 @@ if st.session_state["view_mode"] == "agent":
                                 approved.append(d)
 
                         st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
-                        if st.button("批准所选建议，生成 V2 精修版并进入下方对比 →", type="primary", width="stretch"):
+                        if st.button(
+                            "后台精修中..." if _bg_running else "批准所选建议，生成 V2 精修版并进入下方对比 →",
+                            type="primary",
+                            width="stretch",
+                            disabled=_bg_running,
+                        ):
                             if not approved:
                                 st.warning("请至少勾选 1 条建议再精修。")
                             else:
-                                auto_gen_p = "deepseek" if lang == "ZH" else "gemini"
-                                auto_judge_p = "gemini" if auto_gen_p == "deepseek" else "deepseek"
-                                fresh_cards = load_vault_cards(vault_dir)
-                                cmap = {c["meta"]["id"]: c for c in fresh_cards}
-                                edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
-                                domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
-                                src_cards = edu_cards + [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap] + domain_cards
-
-                                v1_body, notes_tail = _split_resume_and_advisor_notes(st.session_state["v1_resume_md"])
-                                with st.spinner("正在生成 V2 精修版并执行异构模型 V1/V2 防退化验收..."):
-                                    ref = refine_resume_with_critique(
-                                        v1_body_md=v1_body,
-                                        approved_fixes=approved,
-                                        source_cards=src_cards,
-                                        jd_text=st.session_state["jd_text"],
-                                        language=lang,
-                                        provider=auto_gen_p,
-                                    )
-                                    v2_full = f"{ref['refined_body_md'].strip()}\n\n{notes_tail}" if notes_tail else ref["refined_body_md"].strip()
-                                    v1_clean = clean_resume_md_for_export(st.session_state["v1_resume_md"])
-                                    v2_clean = clean_resume_md_for_export(v2_full)
-                                    reg_ab = pairwise_ab_eval(
-                                        original_resume=v1_clean,
-                                        tailored_resume=v2_clean,
-                                        jd_text=st.session_state["jd_text"],
-                                        judge_provider=auto_judge_p,
-                                    )
-
-                                st.session_state["v2_resume_md"] = v2_full
-                                st.session_state["refine_done"] = True
-                                st.session_state["refine_meta"] = {
-                                    "model": ref["stats"]["model"],
-                                    "cost_usd": ref["stats"]["cost_usd"],
-                                    "audit": ref["anti_hallucination_audit"],
-                                    "ab": reg_ab,
-                                    "judge_model": reg_ab["stats"]["model"],
-                                }
-                                v2_hall_ok = ref["anti_hallucination_audit"]["zero_hallucination_pass"]
-                                use_v2 = v2_hall_ok and (reg_ab["winner"] != "original")
-                                if use_v2:
-                                    st.session_state["edited_resume_md"] = v2_full
-                                    st.session_state["active_resume_ver"] = "V2"
-                                    st.session_state["tailor_result"]["anti_hallucination_audit"] = ref["anti_hallucination_audit"]
-                                    st.session_state["refine_meta"]["auto_rollback_reason"] = ""
-                                    md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
-                                    md_path.write_text(v2_full, encoding="utf-8")
-                                    st.session_state["last_saved_md_path"] = str(md_path.resolve())
-                                else:
-                                    reason = (
-                                        "V2 触发确定性反幻觉拦截（出现事实库外数字或技能）"
-                                        if not v2_hall_ok
-                                        else "跨模型防退化盲测判定 V1 初稿整体优于 V2"
-                                    )
-                                    st.session_state["edited_resume_md"] = st.session_state["v1_resume_md"]
-                                    st.session_state["active_resume_ver"] = "V1"
-                                    st.session_state["refine_meta"]["auto_rollback_reason"] = reason
-                                _save_session_snapshot(out_dir)
+                                base_snap = {k: st.session_state.get(k) for k in SESSION_PERSIST_KEYS}
+                                _start_bg_job(
+                                    kind="refine",
+                                    title="正在生成 V2 精修版并完成 V1 vs V2 防退化盲测验收...",
+                                    worker_fn=_worker_refine,
+                                    kwargs={
+                                        "job_id": st.session_state["job_id"],
+                                        "jd_text": st.session_state["jd_text"],
+                                        "lang": lang,
+                                        "approved": approved,
+                                        "selected_ids": list(st.session_state["selected_ids"]),
+                                        "v1_resume_md": st.session_state["v1_resume_md"],
+                                        "vault_dir": vault_dir,
+                                        "out_dir": out_dir,
+                                        "tailor_result": st.session_state["tailor_result"],
+                                        "base_snap": base_snap,
+                                    },
+                                )
                                 st.rerun()
 
                 with col_side:
