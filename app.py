@@ -14,7 +14,7 @@ import streamlit.components.v1 as components
 import yaml
 
 from src.evaluator import critique_resume, pairwise_ab_eval
-from src.ingest import load_resume_text, parse_resume_to_cards, save_cards_to_vault
+from src.ingest import load_resume_text, parse_and_merge_resume_to_vault
 from src.interviewer import (
     apply_gap_answers_to_vault,
     generate_gap_questions,
@@ -1238,27 +1238,41 @@ elif st.session_state["view_mode"] == "vault":
     col_l, col_r = st.columns([1, 1.35], gap="large")
     with col_l:
         with st.container(border=True):
-            st.markdown("**导入或追加旧简历**")
-            uploaded = st.file_uploader("上传 PDF / Markdown / TXT", type=["pdf", "md", "txt"])
-            pasted = st.text_area("或粘贴简历全文", height=180, placeholder="粘贴现有简历全文...")
+            st.markdown("**导入或合并多份旧简历（自动去重无损融合，绝不覆盖旧卡片）**")
+            uploaded_list = st.file_uploader(
+                "支持一次上传 1 份或多份不同版本简历 (PDF / Markdown / TXT)",
+                type=["pdf", "md", "txt"],
+                accept_multiple_files=True,
+            )
+            pasted = st.text_area("或粘贴一份简历全文", height=170, placeholder="粘贴现有简历全文...")
 
-            if st.button("拆解为本地原子卡片", type="primary", width="stretch"):
-                raw_text = ""
-                if uploaded is not None:
-                    tmp_path = out_dir / f"_tmp_{uploaded.name}"
-                    tmp_path.write_bytes(uploaded.getvalue())
-                    raw_text = load_resume_text(tmp_path)
+            if st.button("智能拆解并去重合并入库", type="primary", width="stretch"):
+                raw_sources = []
+                for uf in uploaded_list or []:
+                    tmp_path = out_dir / f"_tmp_{uf.name}"
+                    tmp_path.write_bytes(uf.getvalue())
+                    raw_sources.append((uf.name, load_resume_text(tmp_path)))
                     tmp_path.unlink(missing_ok=True)
-                elif pasted.strip():
-                    raw_text = pasted.strip()
-                if not raw_text:
-                    st.warning("请先上传或粘贴简历内容。")
+                if pasted.strip():
+                    raw_sources.append(("粘贴文本", pasted.strip()))
+
+                if not raw_sources:
+                    st.warning("请先上传至少 1 份简历文件或粘贴简历内容。")
                 else:
-                    st.session_state["original_resume_text"] = raw_text
-                    with st.spinner("正在调用默认解析引擎忠实提取原始事实、技能与指标..."):
-                        parsed_cards, stats = parse_resume_to_cards(raw_text, provider="deepseek")
-                        saved = save_cards_to_vault(parsed_cards, vault_dir)
-                    st.success(f"已生成 {len(saved)} 张本地卡片（执行模型：`{stats['model']}` · 耗时 {stats['latency_sec']}s · ${stats['cost_usd']}）")
+                    st.session_state["original_resume_text"] = raw_sources[0][1]
+                    total_merged = []
+                    total_created = []
+                    last_model = "deepseek-chat"
+                    with st.spinner(f"正在处理 {len(raw_sources)} 份简历并自动与现有事实库去重无损融合..."):
+                        for src_name, raw_text in raw_sources:
+                            res_m = parse_and_merge_resume_to_vault(raw_text, vault_dir, provider="deepseek")
+                            total_merged.extend(res_m["merged"])
+                            total_created.extend(res_m["created"])
+                            last_model = res_m["stats"]["model"]
+                    st.success(
+                        f"已完成 {len(raw_sources)} 份简历智能入库（执行模型：`{last_model}`）："
+                        f"无损融合更新 **{len(total_merged)}** 张已有经历，新增 **{len(total_created)}** 张全新经历！"
+                    )
                     st.rerun()
 
     with col_r:
