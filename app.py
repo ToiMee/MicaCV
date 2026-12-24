@@ -12,7 +12,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
-from PIL import Image, ImageGrab
+from PIL import Image
+try:
+    from PIL import ImageGrab
+except Exception:
+    ImageGrab = None
 import streamlit as st
 import streamlit.components.v1 as components
 import yaml
@@ -343,8 +347,8 @@ st.markdown(
 )
 
 
-def _upsert_tracker(job_id: str, updates: dict):
-    TRACKER_CSV.parent.mkdir(parents=True, exist_ok=True)
+def _upsert_tracker(tracker_csv: Path, job_id: str, updates: dict):
+    tracker_csv.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "job_id", "company", "role", "platform", "source_url", "deadline", "location",
         "language", "status", "resume_md_path", "resume_pdf_path",
@@ -352,8 +356,8 @@ def _upsert_tracker(job_id: str, updates: dict):
     ]
     rows = []
     found = False
-    if TRACKER_CSV.exists():
-        with TRACKER_CSV.open("r", encoding="utf-8", newline="") as f:
+    if tracker_csv.exists():
+        with tracker_csv.open("r", encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
             if reader.fieldnames:
                 for fn in reader.fieldnames:
@@ -370,7 +374,7 @@ def _upsert_tracker(job_id: str, updates: dict):
         base["job_id"] = job_id
         base.update(updates)
         rows.append(base)
-    with TRACKER_CSV.open("w", encoding="utf-8", newline="") as f:
+    with tracker_csv.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
@@ -390,6 +394,8 @@ def _compose_contact_line(data: dict) -> str:
 
 def _read_clipboard_images() -> list[tuple[bytes, str]]:
     """读取本机 Windows 剪贴板中的截图或复制的图片文件（无需先存桌面再拖拽）。"""
+    if ImageGrab is None:
+        return []
     try:
         cb = ImageGrab.grabclipboard()
     except Exception:
@@ -579,6 +585,7 @@ def _worker_stage0(
     target_lang: str,
     cards: list,
     out_dir: Path,
+    tracker_csv: Path,
     base_snap: dict,
 ) -> dict:
     jd_with_company = f"目标公司：{comp_name}\n\n{jd_text.strip()}"
@@ -623,7 +630,7 @@ def _worker_stage0(
     gap_model = gap_stats["model"] + (" (容灾)" if gap_stats.get("fallback_used") else "")
 
     with lock:
-        _upsert_tracker(job_id, {
+        _upsert_tracker(tracker_csv, job_id, {
             "company": comp_name,
             "role": intel_res["plan"].get("role_title", ""),
             "platform": platform,
@@ -671,6 +678,7 @@ def _worker_stage2(
     cards: list,
     vault_dir: Path,
     out_dir: Path,
+    tracker_csv: Path,
     original_resume_text: str,
     base_snap: dict,
 ) -> dict:
@@ -736,7 +744,7 @@ def _worker_stage2(
     audit = tres["anti_hallucination_audit"]
     cr = cres["critique"]
     with lock:
-        _upsert_tracker(job_id, {
+        _upsert_tracker(tracker_csv, job_id, {
             "language": lang,
             "status": "简历待确认(MD就绪)",
             "resume_md_path": str(md_path.relative_to(ROOT_DIR)).replace("\\", "/"),
@@ -1023,18 +1031,21 @@ vault_mode = st.session_state["vault_mode"]
 if vault_mode.startswith("我的私人库"):
     vault_dir = ROOT_DIR / "vault" / "personal"
     out_dir = ROOT_DIR / "outputs" / "personal"
+    active_tracker_csv = out_dir / "applications.csv"
 elif vault_mode.startswith("示例演示库"):
     vault_dir = ROOT_DIR / "vault" / "sample"
     out_dir = ROOT_DIR / "outputs"
+    active_tracker_csv = TRACKER_CSV
 else:
     vault_dir = Path(st.session_state["custom_vault_path"])
     out_dir = ROOT_DIR / "outputs" / "personal"
+    active_tracker_csv = out_dir / "applications.csv"
 
 vault_dir.mkdir(parents=True, exist_ok=True)
 out_dir.mkdir(parents=True, exist_ok=True)
 cards = load_vault_cards(vault_dir)
 user_profile = _load_vault_profile(vault_dir)
-tracker_cnt = len(pd.read_csv(TRACKER_CSV)) if TRACKER_CSV.exists() else 0
+tracker_cnt = len(pd.read_csv(active_tracker_csv)) if active_tracker_csv.exists() else 0
 ds_ok = bool(_get_api_key("DEEPSEEK_API_KEY"))
 gem_ok = bool(_get_api_key("GEMINI_API_KEY"))
 
@@ -1282,6 +1293,7 @@ if st.session_state["view_mode"] == "agent":
                         "target_lang": st.session_state["target_lang"],
                         "cards": cards,
                         "out_dir": out_dir,
+                        "tracker_csv": active_tracker_csv,
                         "base_snap": base_snap,
                     },
                 )
@@ -1484,6 +1496,7 @@ if st.session_state["view_mode"] == "agent":
                                 "cards": cards,
                                 "vault_dir": vault_dir,
                                 "out_dir": out_dir,
+                                "tracker_csv": active_tracker_csv,
                                 "original_resume_text": st.session_state.get("original_resume_text", ""),
                                 "base_snap": base_snap,
                             },
@@ -1800,7 +1813,7 @@ if st.session_state["view_mode"] == "agent":
                             photo_mime=photo_mime,
                         )
                     st.session_state["pdf_result"] = pres
-                    _upsert_tracker(st.session_state["job_id"], {
+                    _upsert_tracker(active_tracker_csv, st.session_state["job_id"], {
                         "status": "待投递(PDF就绪)",
                         "resume_pdf_path": str(pdf_path.relative_to(ROOT_DIR)).replace("\\", "/"),
                     })
@@ -2039,8 +2052,8 @@ elif st.session_state["view_mode"] == "tracker":
     st.markdown('<div class="node-title">全流程投递漏斗追踪</div>', unsafe_allow_html=True)
     st.caption("记录每家岗位状态，区分「已读不回（优化简历）」与「长期未查看（调整投递渠道/时机）」。")
 
-    if TRACKER_CSV.exists():
-        df = pd.read_csv(TRACKER_CSV, dtype=str).fillna("")
+    if active_tracker_csv.exists():
+        df = pd.read_csv(active_tracker_csv, dtype=str).fillna("")
         if "source_url" not in df.columns:
             df.insert(4, "source_url", "")
         if "deadline" not in df.columns:
@@ -2072,5 +2085,6 @@ elif st.session_state["view_mode"] == "tracker":
             },
         )
         if st.button("保存漏斗表修改", type="primary"):
-            edited_df.to_csv(TRACKER_CSV, index=False, encoding="utf-8")
-            st.success("已同步保存至 tracker/applications.csv。")
+            active_tracker_csv.parent.mkdir(parents=True, exist_ok=True)
+            edited_df.to_csv(active_tracker_csv, index=False, encoding="utf-8")
+            st.success(f"已同步保存至 `{active_tracker_csv.resolve()}`。")

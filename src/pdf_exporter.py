@@ -8,6 +8,7 @@ MicaCV | Step 6：最终确认版 Markdown -> 1 页纸 ATS 友好 PDF 导出引�
 """
 
 import base64
+import html as html_lib
 import re
 import shutil
 import subprocess
@@ -85,14 +86,16 @@ def render_resume_html(
     use_photo = is_zh and bool(photo_bytes)
 
     header_html = ""
-    if candidate_name.strip() or contact_line.strip() or use_photo:
+    safe_name = html_lib.escape(candidate_name.strip())
+    safe_contact = html_lib.escape(contact_line.strip())
+    if safe_name or safe_contact or use_photo:
         if use_photo:
             b64 = base64.b64encode(photo_bytes).decode("ascii")
             header_html = f"""
             <header class="resume-header with-photo">
                 <div class="header-text">
-                    <h1>{candidate_name.strip()}</h1>
-                    <p class="contact">{contact_line.strip()}</p>
+                    <h1>{safe_name}</h1>
+                    <p class="contact">{safe_contact}</p>
                 </div>
                 <img class="id-photo" src="data:{photo_mime};base64,{b64}" alt="ID Photo" />
             </header>
@@ -100,8 +103,8 @@ def render_resume_html(
         else:
             header_html = f"""
             <header class="resume-header">
-                <h1>{candidate_name.strip()}</h1>
-                <p class="contact">{contact_line.strip()}</p>
+                <h1>{safe_name}</h1>
+                <p class="contact">{safe_contact}</p>
             </header>
             """
 
@@ -156,9 +159,11 @@ def render_resume_html(
     letter-spacing: 0.5pt;
   }}
   .resume-header .contact {{
-    font-size: 8.8pt;
+    font-size: 8.6pt;
     color: #4b5563;
     margin: 0;
+    line-height: 1.45;
+    word-break: break-word;
   }}
   h2 {{
     font-size: 11pt;
