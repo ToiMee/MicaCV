@@ -52,9 +52,9 @@ st.set_page_config(
 st.markdown(
     """
 <style>
-  /* 隐藏 Streamlit 顶部彩色装饰条与冗余页脚 */
+  /* 隐藏 Streamlit 顶部彩色装饰条、Deploy 按钮与冗余页脚 */
   header[data-testid="stHeader"] { background: transparent; height: 2.2rem; }
-  #MainMenu, footer { visibility: hidden; }
+  div[data-testid="stToolbar"], .stDeployButton, #MainMenu, footer { visibility: hidden; }
 
   /* 暖纸白画布底色 + 点阵画布纹理 */
   .stApp {
@@ -65,6 +65,26 @@ st.markdown(
     font-family: 'Inter', 'Microsoft YaHei', 'PingFang SC', -apple-system, sans-serif;
   }
 
+  /* 强制侧边栏及行内 code 标签清晰可读（防深色主题残留） */
+  section[data-testid="stSidebar"] {
+    background-color: #FFFFFF;
+    border-right: 1px solid #E6E6E1;
+    color: #18181B !important;
+  }
+  section[data-testid="stSidebar"] p,
+  section[data-testid="stSidebar"] label,
+  section[data-testid="stSidebar"] span,
+  section[data-testid="stSidebar"] div {
+    color: #27272A;
+  }
+  code {
+    background-color: #EFEFEA !important;
+    color: #27272A !important;
+    padding: 2px 6px !important;
+    border-radius: 5px !important;
+    font-size: 12px !important;
+  }
+
   /* 收紧主内容区顶部留白 */
   .block-container {
     padding-top: 1.6rem !important;
@@ -72,11 +92,6 @@ st.markdown(
     max-width: 1320px;
   }
 
-  /* 侧边栏极简工作台风格 */
-  section[data-testid="stSidebar"] {
-    background-color: #FFFFFF;
-    border-right: 1px solid #E6E6E1;
-  }
   section[data-testid="stSidebar"] .block-container {
     padding-top: 1.4rem !important;
   }

@@ -7,6 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 拷贝应用源码（.dockerignore 已排除 .env 与个人隐私目录）
+COPY .streamlit/ ./.streamlit/
 COPY src/ ./src/
 COPY app.py ./app.py
 COPY docs/ ./docs/
