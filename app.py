@@ -18,7 +18,7 @@ from src.interviewer import (
     apply_gap_answers_to_vault,
     generate_gap_questions,
 )
-from src.llm_client import _get_api_key
+from src.llm_client import _get_api_key, extract_jd_from_images
 from src.pdf_exporter import clean_resume_md_for_export, export_resume_pdf, render_resume_html
 from src.research import run_company_research
 from src.rubrics import ROLE_RUBRICS
@@ -531,6 +531,23 @@ if st.session_state["view_mode"] == "agent":
                 value=st.session_state["source_url"],
                 placeholder="https://...",
             )
+
+            with st.expander("网站不让复制？上传 1 张或多张 JD 截图自动识图（Gemini MLLM）", expanded=False):
+                jd_imgs = st.file_uploader(
+                    "支持小红书内推图、BOSS直聘截屏、招聘海报 (PNG / JPG / WEBP，可一次选多张长截图)",
+                    type=["png", "jpg", "jpeg", "webp"],
+                    accept_multiple_files=True,
+                )
+                if jd_imgs and st.button("识图提取公司名与 JD 文本", type="secondary"):
+                    with st.spinner("正在调用 Gemini 多模态模型识别截图中的招聘信息..."):
+                        payload = [(f.getvalue(), f.type or "image/png") for f in jd_imgs]
+                        ocr_res = extract_jd_from_images(payload)
+                    if ocr_res["company"] and not st.session_state["company_name"].strip():
+                        st.session_state["company_name"] = ocr_res["company"]
+                    if ocr_res["jd_text"]:
+                        st.session_state["jd_text"] = ocr_res["jd_text"]
+                    st.toast(f"识图完成（{ocr_res['model']} · {ocr_res['latency_sec']}s），已回填下方输入框！")
+                    st.rerun()
 
             jd_val = st.text_area(
                 "目标岗位 JD *（必填，中 / 英文均可）",

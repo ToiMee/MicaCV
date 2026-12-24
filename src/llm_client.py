@@ -6,7 +6,10 @@ AI PM 核心设计：
 2. 算力账单（Observability）：每次调用自动记录 Token 消耗、预估商业成本与响应延迟。
 """
 
+import base64
+import json
 import os
+import re
 import time
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -134,4 +137,69 @@ def call_llm(
             last_err = e
             time.sleep(1.5)
 
+    raise last_err
+
+
+def extract_jd_from_images(images: list[tuple[bytes, str]]) -> dict:
+    """
+    使用原生多模态模型（Gemini 3 Flash / Flash Lite 容灾）从 1 张或多张招聘截图中提取：
+    - company: 识别到的公司名称（未出现则留空）
+    - jd_text: 完整忠实还原的岗位名称、职责与要求文本（支持中/英文）
+    注：DeepSeek 当前为纯文本接口，因此多模态识图专属路由至 Gemini。
+    """
+    api_key = _get_api_key("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("截图识图需要 GEMINI_API_KEY（多模态 MLLM 能力），请先配置免费 Gemini Key！")
+
+    cfg = MODEL_CONFIGS["gemini"]
+    client = OpenAI(
+        api_key=api_key,
+        base_url=cfg["base_url"],
+        default_headers={"Accept-Encoding": "gzip"},
+        timeout=45.0,
+        max_retries=1,
+    )
+
+    content_parts = [
+        {
+            "type": "text",
+            "text": (
+                "请仔细阅读以下招聘岗位截图（可能是小红书帖子、BOSS直聘/实习僧/LinkedIn/JobsDB 截屏或招聘海报），"
+                "忠实完整地提取其中的公司名称和岗位 JD 全文（岗位名称、地点、工作职责、任职要求、加分项等），严禁自行脑补截图中没有的内容。\n"
+                '只输出合法 JSON 对象：{"company": "识别出的公司名（没写则空字符串）", "jd_text": "整理清晰、保留原意的完整 JD 文本"}'
+            ),
+        }
+    ]
+    for img_bytes, mime in images:
+        b64 = base64.b64encode(img_bytes).decode("ascii")
+        content_parts.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime or 'image/png'};base64,{b64}"},
+        })
+
+    last_err = None
+    for model_name in ("gemini-3-flash-preview", "gemini-3.1-flash-lite"):
+        try:
+            t0 = time.time()
+            resp = client.chat.completions.create(
+                model=model_name,
+                messages=[{"role": "user", "content": content_parts}],
+                temperature=0.1,
+            )
+            latency = round(time.time() - t0, 2)
+            raw_text = resp.choices[0].message.content or ""
+            match = re.search(r"\{.*\}", raw_text, re.S)
+            if match:
+                parsed = json.loads(match.group())
+            else:
+                parsed = {"company": "", "jd_text": raw_text.strip()}
+            return {
+                "company": str(parsed.get("company", "")).strip(),
+                "jd_text": str(parsed.get("jd_text", "")).strip(),
+                "model": model_name,
+                "latency_sec": latency,
+            }
+        except Exception as e:
+            last_err = e
+            time.sleep(1.0)
     raise last_err
