@@ -220,15 +220,14 @@ def apply_gap_answers_to_vault(
             p = Path(target_card["file_path"])
             raw = p.read_text(encoding="utf-8")
             if ans_text not in raw:
-                line = f"- [补充 · {item.get('qid', '')}] {ans_text}"
+                line = f"- {ans_text}"
                 p.write_text(_append_line_under_supplement(raw, line), encoding="utf-8")
                 updated_files.append(str(p))
             _sync_verified_metrics(p, new_metrics)
         else:
-            # 跨经历通用背景/行业洞察：始终只复用唯一的 exp_00_domain_profile.md，绝不扩散碎文件
+            # 跨经历通用背景/行业洞察：始终只复用唯一的 exp_00_domain_profile.md，只写用户纯事实，绝不夹带 JD/公司提问前缀
             profile_path = vault_dir / "exp_00_domain_profile.md"
-            q_label = str(item.get("question", "")).strip()[:28]
-            line = f"- [{q_label}] {ans_text}"
+            line = f"- {ans_text}"
             if not profile_path.exists():
                 fm = {
                     "id": "exp_00_domain_profile",

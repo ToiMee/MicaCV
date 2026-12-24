@@ -685,7 +685,7 @@ def _worker_stage2(
     else:
         non_empty = [a for a in answers_payload if str(a.get("answer", "")).strip()]
         if non_empty:
-            lines = [f"- [{a.get('question', '')[:28]}] {a['answer'].strip()}" for a in non_empty]
+            lines = [f"- {a['answer'].strip()}" for a in non_empty]
             ephemeral_metrics = []
             for a in non_empty:
                 ephemeral_metrics.extend(METRIC_EXTRACT_RE.findall(str(a["answer"])))
