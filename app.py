@@ -389,6 +389,57 @@ def _save_vault_profile(
     (v_dir / "_profile.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+SESSION_PERSIST_KEYS = [
+    "flow_stage", "job_id", "company_name", "source_url", "platform",
+    "target_lang", "jd_text", "user_focus", "jd_profile", "intel_result",
+    "selection_result", "selection_model", "selected_ids", "gap_questions",
+    "gap_model", "tailor_result", "edited_resume_md", "v1_resume_md",
+    "v2_resume_md", "active_resume_ver", "refine_done", "refine_meta",
+    "critique_result", "ab_result", "pdf_result",
+]
+
+
+def _save_session_snapshot(o_dir: Path):
+    """每次完成关键节点后，自动将完整任务画布状态留档至本地 _sessions/，刷新或重启不丢失！"""
+    job_id = st.session_state.get("job_id")
+    if not job_id or st.session_state.get("flow_stage", 0) == 0:
+        return
+    sess_dir = o_dir / "_sessions"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    snap = {k: st.session_state.get(k) for k in SESSION_PERSIST_KEYS}
+    snap["saved_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    (sess_dir / f"{job_id}.json").write_text(
+        json.dumps(snap, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+
+
+def _list_session_snapshots(o_dir: Path) -> list[dict]:
+    """列出本地已留档的历史任务快照（按最新保存时间倒序）。"""
+    sess_dir = o_dir / "_sessions"
+    if not sess_dir.exists():
+        return []
+    items = []
+    for f in sorted(sess_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            stage_tag = "待人工确认" if d.get("flow_stage") == 1 else "已完成/可回溯"
+            comp = d.get("company_name") or (d.get("jd_profile") or {}).get("company") or d.get("job_id")
+            role = (d.get("jd_profile") or {}).get("role_title") or ""
+            label = f"{comp} {role}".strip() + f" · {stage_tag} ({d.get('saved_at', '')[5:16]})"
+            items.append({"path": f, "job_id": d.get("job_id", f.stem), "label": label, "data": d})
+        except Exception:
+            continue
+    return items
+
+
+def _restore_session_snapshot(data: dict):
+    """一键将本地历史留档恢复回当前任务画布。"""
+    for k in SESSION_PERSIST_KEYS:
+        if k in data:
+            st.session_state[k] = data[k]
+
+
 def _make_auto_job_id(company: str, role_title: str) -> str:
     """后台自动按「公司_岗位_日期时分」生成易读且安全的任务编号，避免暴露给用户手填。"""
     raw = f"{company}_{role_title}".strip("_")
@@ -530,6 +581,34 @@ if st.session_state["view_mode"] == "agent":
         st.stop()
 
     stage = st.session_state["flow_stage"]
+
+    # 历史任务留档恢复栏（解决 F5 刷新后丢失画布状态的问题，支持随时切回任意历史任务继续编辑）
+    saved_sessions = _list_session_snapshots(out_dir)
+    if saved_sessions:
+        with st.container(border=True):
+            sh1, sh2, sh3 = st.columns([3.2, 1.0, 1.0])
+            sess_labels = [s["label"] for s in saved_sessions]
+            cur_idx = next(
+                (i for i, s in enumerate(saved_sessions) if s["job_id"] == st.session_state.get("job_id")),
+                0,
+            )
+            picked_label = sh1.selectbox(
+                "历史任务留档（每次生成已自动保存在本地，刷新或重启均可一键恢复）",
+                sess_labels,
+                index=cur_idx,
+                key="history_session_picker",
+            )
+            sh2.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            if sh2.button("恢复此留档", width="stretch"):
+                target = saved_sessions[sess_labels.index(picked_label)]
+                _restore_session_snapshot(target["data"])
+                st.toast(f"已恢复历史留档：{target['label']}")
+                st.rerun()
+            sh3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            if sh3.button("＋ 新建任务", width="stretch", key="new_task_top_bar"):
+                _reset_agent_flow()
+                st.rerun()
+        st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
 
     # 顶部动态进度轨：严格只呈现「已发生 + 当前所在」节点，绝不剧透未开始步骤！
     rail_html = '<div class="progress-rail">'
@@ -695,6 +774,7 @@ if st.session_state["view_mode"] == "agent":
                     status.update(label="前半段执行完成，已暂停等待你做关键确认", state="complete")
 
                 st.session_state["flow_stage"] = 1
+                _save_session_snapshot(out_dir)
                 st.rerun()
 
     # ---------- STAGE >= 1：节点 01（已完成情报，可折叠回溯） + 节点 02（HITL 确认点） ----------
@@ -747,6 +827,7 @@ if st.session_state["view_mode"] == "agent":
                         st.session_state["intel_result"] = new_ir
                         st.session_state["jd_profile"] = new_ir["plan"]
                         (out_dir / f"{st.session_state['job_id']}_intel.md").write_text(new_ir["report_md"], encoding="utf-8")
+                        _save_session_snapshot(out_dir)
                     st.toast("三层情报已重新检索更新！")
                     st.rerun()
 
@@ -905,6 +986,7 @@ if st.session_state["view_mode"] == "agent":
                             status.update(label="全流程执行完毕，所有步骤已解锁可回溯", state="complete")
 
                         st.session_state["flow_stage"] = 2
+                        _save_session_snapshot(out_dir)
                         st.rerun()
         else:
             # Stage == 2：节点 02 收纳为可回溯历史块，明确标出选品与采访执行模型
@@ -973,7 +1055,8 @@ if st.session_state["view_mode"] == "agent":
                 if st.button("保存 Markdown 修订", width="stretch"):
                     md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
                     md_path.write_text(st.session_state["edited_resume_md"], encoding="utf-8")
-                    st.toast("已保存 Markdown 修订稿。")
+                    _save_session_snapshot(out_dir)
+                    st.toast("已保存 Markdown 修订稿与本地任务留档。")
 
             with col_ev:
                 t_hr, t_mentor, t_notes = st.tabs(["HR 15秒速扫", "Mentor 3追问", "顾问批注"])
@@ -1058,6 +1141,7 @@ if st.session_state["view_mode"] == "agent":
                                         st.session_state["edited_resume_md"] = st.session_state["v1_resume_md"]
                                         st.session_state["active_resume_ver"] = "V1"
                                         st.session_state["refine_meta"]["auto_rollback_reason"] = reason
+                                    _save_session_snapshot(out_dir)
                                     st.rerun()
                         else:
                             rm = st.session_state["refine_meta"]
@@ -1188,6 +1272,7 @@ if st.session_state["view_mode"] == "agent":
                         "status": "待投递(PDF就绪)",
                         "resume_pdf_path": str(pdf_path.relative_to(ROOT_DIR)).replace("\\", "/"),
                     })
+                    _save_session_snapshot(out_dir)
                     st.rerun()
 
                 if st.session_state["pdf_result"]:
