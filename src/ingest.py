@@ -92,7 +92,8 @@ def save_cards_to_vault(cards: list[dict], vault_dir: Path) -> list[Path]:
             "domain_tags": card.get("domain_tags", []),
             "verified_skills": card.get("verified_skills", []),
             "verified_metrics": card.get("verified_metrics", []),
-            # 产品防误选规则：用户可填写如 ["核心AI产品岗"]，Step 3 筛选器将强制拦截该卡片
+            # 用户可标记核心经历（提高推荐优先级），或通过 Step 3 审核自动记忆偏好
+            "is_core": False,
             "not_for": [],
             "user_notes": "",
         }

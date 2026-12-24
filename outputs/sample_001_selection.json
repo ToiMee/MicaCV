@@ -1,0 +1,73 @@
+{
+  "role": "AI产品经理",
+  "selected_count": 1,
+  "selected_ids": [
+    "exp_02_mica_space"
+  ],
+  "education_ids": [
+    "exp_01_hku_msc_geospatial"
+  ],
+  "all_candidates": [
+    {
+      "id": "exp_02_mica_space",
+      "title": "Mica Space｜长上下文 AI 对话分支浏览器插件",
+      "category": "project",
+      "is_core": true,
+      "tier": "strong",
+      "relevance_score": 10.0,
+      "action_match_score": 9.0,
+      "effective_score": 11.05,
+      "reason": "高度契合 JD 中的“AI 交互范式设计”与“Agent 逻辑”，通过树状分支解决长对话痛点，体现了极强的产品洞察与落地闭环能力，应作为核心经历首位展示。",
+      "file_path": "D:\\MicaCV\\vault\\sample\\exp_02_mica_space.md",
+      "selected": true
+    },
+    {
+      "id": "exp_03_hk_transit_accessibility",
+      "title": "香港公共交通站点可达性与空间聚类分析",
+      "category": "project",
+      "is_core": false,
+      "tier": "borderline",
+      "relevance_score": 4.0,
+      "action_match_score": 5.0,
+      "effective_score": 4.45,
+      "reason": "虽具备数据分析与 Python 技能，但属于地理空间分析领域，与 AI 产品经理核心的“大模型/Agent/交互设计”关联度较低，仅作为辅助证明逻辑思维能力的补充项。",
+      "file_path": "D:\\MicaCV\\vault\\sample\\exp_03_hk_transit_accessibility.md",
+      "selected": false
+    },
+    {
+      "id": "exp_04_college_welcome_party",
+      "title": "学院迎新晚会宣传组成员",
+      "category": "campus",
+      "is_core": false,
+      "tier": "skip",
+      "relevance_score": 1.0,
+      "action_match_score": 1.0,
+      "effective_score": 1.0,
+      "reason": "属于基础行政与宣传工作，与 AI 产品经理的专业能力要求完全脱节，建议在简历中删除以节省空间。",
+      "file_path": "D:\\MicaCV\\vault\\sample\\exp_04_college_welcome_party.md",
+      "selected": false
+    },
+    {
+      "id": "exp_05_campus_ai_lecture_volunteer",
+      "title": "校园 AI 趋势分享会活动统筹志愿者",
+      "category": "campus",
+      "is_core": false,
+      "tier": "skip",
+      "relevance_score": 1.0,
+      "action_match_score": 1.0,
+      "effective_score": 1.0,
+      "reason": "虽标题包含“AI”，但实质为会务打杂与基础问卷统计，缺乏产品定义、技术理解或数据驱动策略的实质性贡献，属于典型的伪相关经历。",
+      "file_path": "D:\\MicaCV\\vault\\sample\\exp_05_campus_ai_lecture_volunteer.md",
+      "selected": false
+    }
+  ],
+  "stats": {
+    "provider": "gemini-lite",
+    "model": "gemini-3.1-flash-lite",
+    "prompt_tokens": 2537,
+    "completion_tokens": 428,
+    "total_tokens": 2965,
+    "cost_usd": 0.000425,
+    "latency_sec": 2.78
+  }
+}

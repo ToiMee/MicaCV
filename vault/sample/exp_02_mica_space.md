@@ -14,6 +14,7 @@ verified_skills:
 - AI 辅助编码
 - GitHub
 verified_metrics: []
+is_core: true
 not_for: []
 user_notes: ''
 ---
