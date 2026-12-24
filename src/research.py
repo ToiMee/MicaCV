@@ -30,36 +30,57 @@ INTEL_DISCLAIMER_BANNER = (
 )
 
 
+def _ddgs_text_once(query: str, max_results: int = 4) -> list[dict]:
+    with DDGS() as ddgs:
+        raw = list(ddgs.text(query, max_results=max_results))
+    return [
+        {
+            "title": item.get("title", ""),
+            "url": item.get("href", ""),
+            "snippet": item.get("body", ""),
+        }
+        for item in raw
+        if item.get("href")
+    ]
+
+
 def web_search(query: str, max_results: int = 4) -> dict:
-    """免费公开网页检索（DuckDuckGo / ddgs），失败时诚实降级不编造。"""
-    try:
-        with DDGS() as ddgs:
-            raw = list(ddgs.text(query, max_results=max_results))
-        results = [
-            {
-                "title": item.get("title", ""),
-                "url": item.get("href", ""),
-                "snippet": item.get("body", ""),
-            }
-            for item in raw
-            if item.get("href")
-        ]
-        if not results:
-            return {
-                "status": "empty",
-                "query": query,
-                "results": [],
-                "message": "公开网络未检索到相关公开资料，严禁模型脑补。",
-            }
-        return {"status": "ok", "query": query, "results": results}
-    except Exception as e:
+    """
+    免费公开网页检索（DuckDuckGo / ddgs）：
+    - 治本优化：若长搜索词无结果，自动截短为前 2-3 个核心关键词再试一次，大幅提高中文公司命中率；
+    - 失败时诚实降级不编造，并标记 retryable=True 供前端一键重试。
+    """
+    tokens = [t for t in query.split() if t.strip()]
+    candidates = [query]
+    if len(tokens) > 3:
+        candidates.append(" ".join(tokens[:3]))
+    if len(tokens) > 2:
+        candidates.append(" ".join(tokens[:2]))
+
+    last_err = ""
+    for q in candidates:
+        try:
+            results = _ddgs_text_once(q, max_results=max_results)
+            if results:
+                return {"status": "ok", "query": q, "results": results}
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+
+    if last_err and "No results found" not in last_err:
         return {
             "status": "api_unavailable",
             "query": query,
             "results": [],
-            "error": f"{type(e).__name__}: {e}",
-            "message": "公开网页检索接口当前限流或异常，建议稍后重试（严禁凭记忆编造）。",
+            "retryable": True,
+            "message": "公开网页检索接口当前限流或网络波动，可点击上方重试按钮再跑一次（严禁模型凭记忆编造）。",
         }
+    return {
+        "status": "empty",
+        "query": query,
+        "results": [],
+        "retryable": True,
+        "message": "公开网络暂未检索到对应资料，可点击重试或更换关键词后再查（严禁模型脑补）。",
+    }
 
 
 def plan_jd_research(jd_text: str, user_focus: str = "", provider: str = "gemini-lite") -> tuple[dict, dict]:
@@ -78,16 +99,16 @@ def plan_jd_research(jd_text: str, user_focus: str = "", provider: str = "gemini
   "company": "公司名",
   "department": "部门或事业群（没写则填未知）",
   "role_title": "岗位名称",
-  "role_key": "从以下 6 个里选最匹配的一个: ai_pm | data_ds | swe_ai | ba_strategy | operations | general",
-  "domain_focus": "该岗位所属的垂直行业/业务语境，如 游戏/互动娱乐、社会价值/公益科技(SSV)、地理空间、金融科技、美妆快消等",
+  "role_key": "从以下 7 个里选最匹配的一个: ai_pm | data_ds | swe_ai | ba_strategy | operations | aigc_design | general",
+  "domain_focus": "该岗位所属的垂直行业/业务语境，如 游戏/互动娱乐、社会价值/公益科技(SSV)、影视/AIGC设计、地理空间、金融科技等",
   "location": "地点（没写则填未知）",
   "language": "ZH 或 EN",
   "core_requirements": ["核心硬要求1", "核心硬要求2", "核心硬要求3"],
   "hidden_project_clues": ["从JD字里行间推断出该团队可能在做的方向线索1", "线索2"],
   "search_queries": {{
-    "L1_culture": "用于搜L1公司使命与文化的简短精准关键词",
-    "L2_department": "用于搜L2部门近期产品与AI动态的关键词（带年份）",
-    "L3_project_and_interview": "用于搜L3具体团队项目或近期面经的关键词"
+    "L1_culture": "简短精准 2-3 个词，如：丝路视觉 公司介绍 文化",
+    "L2_department": "简短精准 2-3 个词（勿堆砌超过 4 个词），如：丝路视觉 AIGC 2025",
+    "L3_project_and_interview": "简短精准 2-3 个词，如：丝路视觉 面试 经验"
   }}
 }}
 {focus_note}
@@ -162,6 +183,7 @@ def verify_intel_citations(report_text: str) -> dict:
 def run_company_research(
     jd_text: str,
     user_focus: str = "",
+    platform: str = "",
     planner_provider: str = "gemini-lite",
     synthesizer_provider: str = "deepseek",
     interactive: bool = False,
@@ -186,12 +208,19 @@ def run_company_research(
             evidence[layer] = web_search(q, max_results=4)
 
     # 3. Synthesizer 综合输出三层情报简报
+    platform_note = (
+        f"本次 JD 来源渠道为「{platform}」。若是「公司官网」等官方一手渠道，JD 本身的岗位要求与技术栈属于**官方一手信息（高可信）**，仅在缺少外部新闻/年报佐证其商业进展时注明“待第三方公开报道交叉验证”，切勿将官方 JD 贬低为低可信自述。"
+        if platform
+        else ""
+    )
     synth_prompt = f"""你是 MicaCV 投前情报分析师。请严格基于下方的【JD 解析结果】和【实时联网检索素材】，生成一份「三层公司与项目组情报简报」，帮助求职者判断该岗位值不值得投、以及简历该往哪个方向发力。
 
 【核心红线（必须严格遵守）】
-1. **来源与年份强制标注**：凡是引用了公开事实、业务数据、产品动态，必须在同一行末尾附带素材中的真实链接与年份，格式：(来源: https://xxx, 2025)。
-2. **绝不捏造 L3 保密项目**：如果联网素材中没有确凿披露该岗位对应的具体内部项目名称或保密细节，**严禁靠记忆瞎编**！必须明确标注 `**[🔒 L3具体项目未公开/可能涉密]**`，只列出从 JD 字面提取的合理方向推断（并标明“基于JD推断，非公开实锤”）。
-3. **接口异常诚实披露**：如果某层搜索返回 `empty` 或 `api_unavailable`，必须如实写明“该层公开资料不足/接口受限，建议人工补充或稍后重试”。
+1. **自然中文表达，严禁泄露内部程序变量名**：报告正文中**绝对不要出现** `hidden_project_clues`、`core_requirements`、`api_unavailable`、`DDGSException`、`empty` 等程序内部英文变量名或报错类名！请全部翻译为自然中文（如“JD 职责线索”、“核心任职要求”、“公开检索暂未命中或接口波动”）。
+2. **来源与年份强制标注**：凡是引用了公开新闻/网站事实与数据，必须在同一行末尾附带素材中的真实链接与年份，格式：(来源: https://xxx, 2025)。
+3. **渠道权威性说明**：{platform_note}
+4. **绝不捏造 L3 保密项目**：如果联网素材中没有确凿披露该岗位对应的具体内部项目名称或保密细节，**严禁靠记忆瞎编**！必须明确标注 `**[🔒 L3具体项目未公开/可能涉密]**`，只列出从 JD 职责提取的合理方向推断（并标明“基于 JD 推断，非公开实锤”）。
+5. **检索未命中诚实披露**：如果某层搜索未拿到有效结果，请简洁提示“该层公开资料暂未检索到或接口波动，可点击页面重试按钮再次检索”。
 
 请严格按以下 5 个板块输出 Markdown：
 ### 一、L1 公司使命与用人文化

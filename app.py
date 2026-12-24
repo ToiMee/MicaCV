@@ -640,6 +640,7 @@ if st.session_state["view_mode"] == "agent":
                     intel_res = run_company_research(
                         jd_text=jd_with_company,
                         user_focus=st.session_state["user_focus"],
+                        platform=st.session_state["platform"],
                         planner_provider="gemini-lite",
                         synthesizer_provider="deepseek",
                     )
@@ -700,11 +701,17 @@ if st.session_state["view_mode"] == "agent":
         ir = st.session_state["intel_result"]
         prof = st.session_state["jd_profile"] or {}
 
-        # 已完成节点 01：明确展示执行模型（规划 + 综合）与成本
+        # 已完成节点 01：明确展示执行模型（规划 + 综合）、检测未命中层级提供一键重搜按钮
         p_m = ir["routing_stats"]["planner"]["model"]
         s_m = ir["routing_stats"]["synthesizer"]["model"]
+        failed_layers = [
+            layer for layer, ev in (ir.get("evidence") or {}).items()
+            if isinstance(ev, dict) and ev.get("status") != "ok"
+        ]
+        role_k_cur = prof.get("role_key", "general")
+        role_zh_cur = ROLE_RUBRICS.get(role_k_cur, ROLE_RUBRICS["general"])["name"]
         with st.container(border=True):
-            c_h1, c_h2 = st.columns([2.6, 2.2])
+            c_h1, c_h2 = st.columns([2.5, 2.3])
             c_h1.markdown(
                 f'<div class="node-kicker">NODE 01 · COMPLETED</div>'
                 f'<div class="node-title">三层情报尽调 · {prof.get("company", "")} {prof.get("role_title", "")}</div>',
@@ -713,11 +720,34 @@ if st.session_state["view_mode"] == "agent":
             c_h2.markdown(
                 f'<div style="text-align:right;font-size:12px;color:#52525B;padding-top:6px;line-height:1.7;">'
                 f'执行模型 <code>{p_m}</code> → <code>{s_m}</code><br/>'
-                f'职能 <code>{prof.get("role_key", "general")}</code> · 语境 <code>{prof.get("domain_focus", "-")}</code> · '
+                f'职能 <code>{role_zh_cur} ({role_k_cur})</code> · 语境 <code>{prof.get("domain_focus", "-")}</code> · '
                 f'${ir["routing_stats"]["total_cost_usd"]}'
                 f'</div>',
                 unsafe_allow_html=True,
             )
+
+            # 若 L1/L2/L3 有任一层检索未命中或接口波动，提供就地一键重试按钮（不丢失当前步骤！）
+            if failed_layers:
+                rt1, rt2 = st.columns([3.5, 1.3])
+                rt1.caption(f"检测到部分情报层公开检索未命中或网络波动（{', '.join(failed_layers)}），可点击右侧一键重新检索。")
+                if rt2.button("重新联网检索情报", key="retry_intel_btn", width="stretch"):
+                    comp_name = st.session_state["company_name"].strip() or prof.get("company", "")
+                    jd_with_company = f"目标公司：{comp_name}\n\n{st.session_state['jd_text'].strip()}"
+                    with st.spinner("正在使用优化短关键词重新联网检索三层情报..."):
+                        new_ir = run_company_research(
+                            jd_text=jd_with_company,
+                            user_focus=st.session_state["user_focus"],
+                            platform=st.session_state["platform"],
+                            planner_provider="gemini-lite",
+                            synthesizer_provider="deepseek",
+                        )
+                        new_ir["plan"]["company"] = comp_name
+                        st.session_state["intel_result"] = new_ir
+                        st.session_state["jd_profile"] = new_ir["plan"]
+                        (out_dir / f"{st.session_state['job_id']}_intel.md").write_text(new_ir["report_md"], encoding="utf-8")
+                    st.toast("三层情报已重新检索更新！")
+                    st.rerun()
+
             with st.expander("展开查看完整 L1 / L2 / L3 情报简报与面试反问弹药", expanded=(stage == 1)):
                 st.markdown(ir["report_md"])
 
@@ -757,11 +787,11 @@ if st.session_state["view_mode"] == "agent":
                         if checked:
                             new_selected.append(item["id"])
 
-                        tier_pill = {
-                            "strong": '<span class="pill pill-strong">强推荐</span>',
-                            "borderline": '<span class="pill pill-mid">备选</span>',
-                            "skip": '<span class="pill pill-skip">建议跳过</span>',
-                        }.get(item["tier"], "")
+                        tier_pill = (
+                            '<span class="pill pill-strong">强推荐</span>'
+                            if item["tier"] == "strong"
+                            else '<span class="pill pill-mid">备选</span>'
+                        )
                         core_pill = '<span class="pill pill-core">核心</span>' if item["is_core"] else ""
                         c_body.markdown(
                             f"{tier_pill}{core_pill} **{item['title']}** "
@@ -797,10 +827,15 @@ if st.session_state["view_mode"] == "agent":
                         })
 
                 st.divider()
-                p_c1, p_c2, p_c3 = st.columns([1.1, 1.5, 1.6])
+                p_c1, p_c2, p_c3 = st.columns([1.45, 1.35, 1.5])
                 role_keys = list(ROLE_RUBRICS.keys())
                 d_idx = role_keys.index(prof["role_key"]) if prof.get("role_key") in role_keys else 0
-                role_key = p_c1.selectbox("职能骨架（已自动识别）", role_keys, index=d_idx)
+                role_key = p_c1.selectbox(
+                    "职能骨架（已自动识别）",
+                    role_keys,
+                    index=d_idx,
+                    format_func=lambda k: f"{ROLE_RUBRICS[k]['name']} ({k})",
+                )
                 domain_focus = p_c2.text_input("垂直行业语境（可微调）", value=prof.get("domain_focus", ""))
                 lang = st.session_state["target_lang"]
                 # 自动路由分工：中文重构用 DeepSeek，英文重构用 Gemini，裁判自动切换异构模型，用户零心智负担

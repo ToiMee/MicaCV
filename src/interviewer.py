@@ -28,7 +28,7 @@ def auto_classify_jd(jd_text: str, provider: str = "gemini-lite") -> tuple[dict,
   "company": "公司名（没写填未知）",
   "department": "部门/事业群（没写填未知）",
   "role_title": "岗位名称",
-  "role_key": "必须是以下之一: ai_pm | data_ds | swe_ai | ba_strategy | operations | general",
+  "role_key": "必须是以下之一: ai_pm | data_ds | swe_ai | ba_strategy | operations | aigc_design | general",
   "domain_focus": "垂直行业或业务语境（如：游戏/互动娱乐、可持续社会价值/公益科技、地理空间、电商零售等）",
   "soft_domain_preferences": ["该岗位隐性看重的领域兴趣或背景1", "偏好2"]
 }}
