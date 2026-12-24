@@ -22,6 +22,13 @@ URL_PATTERN = re.compile(r"https?://[^\s\)\]>\"']+")
 YEAR_PATTERN = re.compile(r"\b20\d{2}\b")
 FLAG_TAG = " **[⚠️待核验:缺来源或年份]**"
 
+# 确定性信任声明横幅（由代码硬注入每份情报顶部，绝不依赖大模型概率输出）
+INTEL_DISCLAIMER_BANNER = (
+    "> ⚠️ **信息来源与免责声明**：本报告所有公开信息均标注出处与年份，"
+    "**仅供参考，可能已过时或因公司内部调整发生变化，不代表完全事实**。"
+    "涉及具体项目组与团队归属请以官方招聘渠道及面试官一手沟通为准。\n\n"
+)
+
 
 def web_search(query: str, max_results: int = 4) -> dict:
     """免费公开网页检索（DuckDuckGo / ddgs），失败时诚实降级不编造。"""
@@ -215,7 +222,7 @@ def run_company_research(
     return {
         "plan": plan,
         "evidence": evidence,
-        "report_md": audit["checked_report"],
+        "report_md": INTEL_DISCLAIMER_BANNER + audit["checked_report"],
         "audit": {k: v for k, v in audit.items() if k != "checked_report"},
         "routing_stats": {
             "planner": p_stats,
