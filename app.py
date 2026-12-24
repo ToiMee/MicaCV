@@ -304,7 +304,7 @@ st.markdown(
 def _upsert_tracker(job_id: str, updates: dict):
     TRACKER_CSV.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
-        "job_id", "company", "role", "platform", "location",
+        "job_id", "company", "role", "platform", "source_url", "location",
         "language", "status", "resume_md_path", "resume_pdf_path",
         "applied_date", "funnel_notes",
     ]
@@ -314,12 +314,15 @@ def _upsert_tracker(job_id: str, updates: dict):
         with TRACKER_CSV.open("r", encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
             if reader.fieldnames:
-                fieldnames = reader.fieldnames
+                for fn in reader.fieldnames:
+                    if fn not in fieldnames:
+                        fieldnames.append(fn)
             for row in reader:
-                if row["job_id"] == job_id:
-                    row.update(updates)
+                normalized = {k: row.get(k, "") for k in fieldnames}
+                if normalized["job_id"] == job_id:
+                    normalized.update(updates)
                     found = True
-                rows.append(row)
+                rows.append(normalized)
     if not found:
         base = {k: "" for k in fieldnames}
         base["job_id"] = job_id
@@ -360,6 +363,8 @@ def _init_state():
         #   2 = completed (Agent 已自动完成回写+零幻觉重构+反幻觉校验+跨模型毒舌评审，全部历史节点可回溯，进入终审与A4导出)
         "flow_stage": 0,
         "job_id": f"job_{datetime.now().strftime('%m%d_%H%M')}",
+        "company_name": "",
+        "source_url": "",
         "platform": "BOSS直聘",
         "target_lang": "ZH",
         "jd_text": "",
@@ -388,12 +393,12 @@ def _init_state():
 
 def _reset_agent_flow():
     for k in [
-        "jd_text", "user_focus", "jd_profile", "intel_result",
+        "company_name", "source_url", "jd_text", "user_focus", "jd_profile", "intel_result",
         "selection_result", "selected_ids", "gap_questions",
         "tailor_result", "edited_resume_md", "critique_result",
         "ab_result", "pdf_result",
     ]:
-        st.session_state[k] = [] if k in {"selected_ids", "gap_questions"} else ("" if k in {"jd_text", "user_focus", "edited_resume_md"} else ({} if k == "jd_profile" else None))
+        st.session_state[k] = [] if k in {"selected_ids", "gap_questions"} else ("" if k in {"company_name", "source_url", "jd_text", "user_focus", "edited_resume_md"} else ({} if k == "jd_profile" else None))
     st.session_state["flow_stage"] = 0
     st.session_state["job_id"] = f"job_{datetime.now().strftime('%m%d_%H%M')}"
 
@@ -505,21 +510,32 @@ if st.session_state["view_mode"] == "agent":
                 f"已就绪本地事实库（{len(cards)} 张卡片）。点击启动后，Agent 将自动完成「JD 定岗 → 三层情报尽调 → 防误选分层筛选 → 生成缺口采访」，仅在需要你拍板时暂停一次。"
             )
 
-            c1, c2 = st.columns([1.4, 1])
+            c1, c2, c3 = st.columns([1.3, 1.1, 0.8])
+            st.session_state["company_name"] = c1.text_input(
+                "公司名称 *（必填）",
+                value=st.session_state["company_name"],
+                placeholder="如：腾讯 SSV / 字节跳动 / 汇丰银行",
+            )
             cur_plat = st.session_state["platform"]
             plat_idx = PLATFORM_OPTIONS.index(cur_plat) if cur_plat in PLATFORM_OPTIONS else PLATFORM_OPTIONS.index("其他")
-            picked_plat = c1.selectbox("岗位平台", PLATFORM_OPTIONS, index=plat_idx)
+            picked_plat = c2.selectbox("岗位平台", PLATFORM_OPTIONS, index=plat_idx)
             if picked_plat == "其他":
-                custom_plat = c1.text_input("填写其他渠道名称", value="" if cur_plat in PLATFORM_OPTIONS else cur_plat, placeholder="如：HKU Career / 公众号 / 微信群")
+                custom_plat = c2.text_input("填写其他渠道名称", value="" if cur_plat in PLATFORM_OPTIONS else cur_plat, placeholder="如：HKU Career / 公众号 / 微信群")
                 st.session_state["platform"] = custom_plat.strip() or "其他"
             else:
                 st.session_state["platform"] = picked_plat
-            st.session_state["target_lang"] = c2.selectbox("目标简历语言", ["ZH", "EN"], index=0)
+            st.session_state["target_lang"] = c3.selectbox("目标简历语言", ["ZH", "EN"], index=0)
+
+            st.session_state["source_url"] = st.text_input(
+                "来源网址（选填，将存入漏斗表方便一键回跳投递）",
+                value=st.session_state["source_url"],
+                placeholder="https://...",
+            )
 
             jd_val = st.text_area(
-                "目标岗位 JD（中 / 英文均可）",
+                "目标岗位 JD *（必填，中 / 英文均可）",
                 value=st.session_state["jd_text"],
-                height=190,
+                height=180,
                 placeholder="把来自 BOSS直聘 / 实习僧 / LinkedIn / JobsDB 的 JD 原文粘贴在这里...",
             )
             st.session_state["jd_text"] = jd_val
@@ -531,68 +547,72 @@ if st.session_state["view_mode"] == "agent":
                 placeholder="例如：转正率、是否偏落地、所在业务线近况...",
             )
             btn_col.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-            start_btn = btn_col.button("启动 Agent →", type="primary", width="stretch")
+            can_start = bool(st.session_state["company_name"].strip() and jd_val.strip())
+            start_btn = btn_col.button("启动 Agent →", type="primary", width="stretch", disabled=not can_start)
+            if not can_start:
+                st.caption("请先填写「公司名称」与「目标岗位 JD」后，即可启动 Agent。")
 
             if start_btn:
-                if not jd_val.strip():
-                    st.warning("请先粘贴目标岗位 JD。")
-                else:
-                    # Agent 自主连跑 Phase 1：三层情报尽调 -> 分层选品 -> 生成主动采访问题
-                    with st.status("Agent 正在自主执行前半段流水线...", expanded=True) as status:
-                        st.write("01 · 正在解析 JD 并联网调研 L1 公司文化 / L2 业务线 / L3 具体项目线索...")
-                        intel_res = run_company_research(
-                            jd_text=jd_val,
-                            user_focus=st.session_state["user_focus"],
-                            planner_provider="gemini-lite",
-                            synthesizer_provider="deepseek",
-                        )
-                        st.session_state["intel_result"] = intel_res
-                        st.session_state["jd_profile"] = intel_res["plan"]
-                        st.session_state["job_id"] = _make_auto_job_id(
-                            intel_res["plan"].get("company", ""),
-                            intel_res["plan"].get("role_title", ""),
-                        )
-                        intel_path = out_dir / f"{st.session_state['job_id']}_intel.md"
-                        intel_path.write_text(intel_res["report_md"], encoding="utf-8")
+                comp_name = st.session_state["company_name"].strip()
+                jd_with_company = f"目标公司：{comp_name}\n\n{jd_val.strip()}"
+                # Agent 自主连跑 Phase 1：三层情报尽调 -> 分层选品 -> 生成主动采访问题
+                with st.status("Agent 正在自主执行前半段流水线...", expanded=True) as status:
+                    st.write(f"01 · 正在针对「{comp_name}」解析 JD 并联网调研 L1 公司文化 / L2 业务线 / L3 具体项目线索...")
+                    intel_res = run_company_research(
+                        jd_text=jd_with_company,
+                        user_focus=st.session_state["user_focus"],
+                        planner_provider="gemini-lite",
+                        synthesizer_provider="deepseek",
+                    )
+                    intel_res["plan"]["company"] = comp_name
+                    st.session_state["intel_result"] = intel_res
+                    st.session_state["jd_profile"] = intel_res["plan"]
+                    st.session_state["job_id"] = _make_auto_job_id(
+                        comp_name,
+                        intel_res["plan"].get("role_title", ""),
+                    )
+                    intel_path = out_dir / f"{st.session_state['job_id']}_intel.md"
+                    intel_path.write_text(intel_res["report_md"], encoding="utf-8")
 
-                        st.write(f"02 · 自动定岗完成（`{intel_res['plan'].get('role_key')}` × `{intel_res['plan'].get('domain_focus')}`），正在对 {len(cards)} 张本地卡片做防误选分层评分...")
-                        sel_res, _ = score_and_tier_experiences(
-                            cards=cards,
-                            jd_text=jd_val,
-                            intel_summary=intel_res["report_md"],
-                            role_title=intel_res["plan"].get("role_title", ""),
-                            provider="gemini-lite",
-                        )
-                        st.session_state["selection_result"] = sel_res
-                        st.session_state["selected_ids"] = [c["id"] for c in sel_res["candidates"] if c["selected"]]
+                    st.write(f"02 · 自动定岗完成（`{intel_res['plan'].get('role_key')}` × `{intel_res['plan'].get('domain_focus')}`），正在对 {len(cards)} 张本地卡片做防误选分层评分...")
+                    sel_res, _ = score_and_tier_experiences(
+                        cards=cards,
+                        jd_text=jd_with_company,
+                        intel_summary=intel_res["report_md"],
+                        role_title=intel_res["plan"].get("role_title", ""),
+                        provider="gemini-lite",
+                    )
+                    st.session_state["selection_result"] = sel_res
+                    st.session_state["selected_ids"] = [c["id"] for c in sel_res["candidates"] if c["selected"]]
 
-                        st.write("03 · 正在对照三支柱 Profile 识别事实缺口，生成针对性采访问题...")
-                        cmap = {c["meta"]["id"]: c for c in cards}
-                        init_cards = [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap]
-                        if not init_cards:
-                            init_cards = [c for c in cards if c["meta"].get("category") != "education"][:2]
-                        qs, _ = generate_gap_questions(
-                            selected_cards=init_cards,
-                            jd_text=jd_val,
-                            jd_profile=intel_res["plan"],
-                            intel_summary=intel_res["report_md"],
-                            provider="deepseek",
-                        )
-                        st.session_state["gap_questions"] = qs
+                    st.write("03 · 正在对照三支柱 Profile 识别事实缺口，生成针对性采访问题...")
+                    cmap = {c["meta"]["id"]: c for c in cards}
+                    init_cards = [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap]
+                    if not init_cards:
+                        init_cards = [c for c in cards if c["meta"].get("category") != "education"][:2]
+                    qs, _ = generate_gap_questions(
+                        selected_cards=init_cards,
+                        jd_text=jd_with_company,
+                        jd_profile=intel_res["plan"],
+                        intel_summary=intel_res["report_md"],
+                        provider="deepseek",
+                    )
+                    st.session_state["gap_questions"] = qs
 
-                        _upsert_tracker(st.session_state["job_id"], {
-                            "company": intel_res["plan"].get("company", ""),
-                            "role": intel_res["plan"].get("role_title", ""),
-                            "platform": st.session_state["platform"],
-                            "location": intel_res["plan"].get("location", ""),
-                            "language": st.session_state["target_lang"],
-                            "status": "已调研(待选经历)",
-                            "funnel_notes": "Agent 已自动完成情报与初筛，等待人工确认",
-                        })
-                        status.update(label="前半段执行完成，已暂停等待你做关键确认", state="complete")
+                    _upsert_tracker(st.session_state["job_id"], {
+                        "company": comp_name,
+                        "role": intel_res["plan"].get("role_title", ""),
+                        "platform": st.session_state["platform"],
+                        "source_url": st.session_state["source_url"].strip(),
+                        "location": intel_res["plan"].get("location", ""),
+                        "language": st.session_state["target_lang"],
+                        "status": "已调研(待选经历)",
+                        "funnel_notes": "Agent 已自动完成情报与初筛，等待人工确认",
+                    })
+                    status.update(label="前半段执行完成，已暂停等待你做关键确认", state="complete")
 
-                    st.session_state["flow_stage"] = 1
-                    st.rerun()
+                st.session_state["flow_stage"] = 1
+                st.rerun()
 
     # ---------- STAGE >= 1：节点 01（已完成情报，可折叠回溯） + 节点 02（HITL 确认点） ----------
     if stage >= 1:
@@ -984,9 +1004,11 @@ elif st.session_state["view_mode"] == "tracker":
 
     if TRACKER_CSV.exists():
         df = pd.read_csv(TRACKER_CSV, dtype=str).fillna("")
+        if "source_url" not in df.columns:
+            df.insert(4, "source_url", "")
     else:
         df = pd.DataFrame(columns=[
-            "job_id", "company", "role", "platform", "location",
+            "job_id", "company", "role", "platform", "source_url", "location",
             "language", "status", "resume_md_path", "resume_pdf_path",
             "applied_date", "funnel_notes",
         ])
@@ -1005,6 +1027,7 @@ elif st.session_state["view_mode"] == "tracker":
             num_rows="dynamic",
             width="stretch",
             column_config={
+                "source_url": st.column_config.LinkColumn("来源网址"),
                 "status": st.column_config.SelectboxColumn("当前阶段", options=STATUS_OPTIONS, required=True),
                 "language": st.column_config.SelectboxColumn("语言", options=["ZH", "EN"]),
             },
