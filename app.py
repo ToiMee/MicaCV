@@ -234,6 +234,40 @@ st.markdown(
     color: #18181B !important;
   }
 
+  /* 历史留档下拉菜单（Popover）：每行词条点击即恢复、右侧 × 即删除 */
+  [data-testid="stPopover"] > button {
+    background-color: #FFFFFF !important;
+    color: #18181B !important;
+    border: 1px solid #D4D4CE !important;
+    border-radius: 8px !important;
+    justify-content: space-between !important;
+    font-weight: 400 !important;
+    padding: 0.45rem 0.85rem !important;
+  }
+  [data-testid="stPopover"] > button:hover {
+    border-color: #18181B !important;
+  }
+  [data-testid="stPopoverBody"] {
+    background-color: #FFFFFF !important;
+    border: 1px solid #E4E4DE !important;
+    border-radius: 10px !important;
+    min-width: 480px !important;
+    padding: 8px 10px !important;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08) !important;
+  }
+  [data-testid="stPopoverBody"] button[kind="tertiary"] {
+    justify-content: flex-start !important;
+    text-align: left !important;
+    color: #18181B !important;
+    padding: 6px 10px !important;
+    border-radius: 6px !important;
+    font-size: 13.5px !important;
+    font-weight: 400 !important;
+  }
+  [data-testid="stPopoverBody"] button[kind="tertiary"]:hover {
+    background-color: #F3F3EE !important;
+  }
+
   code {
     background-color: #EFEFEA !important;
     color: #27272A !important;
@@ -1001,51 +1035,45 @@ if st.session_state["view_mode"] == "agent":
     if _cur_bg_job and _cur_bg_job.get("status") in ("running", "error"):
         _render_bg_job_panel()
 
-    # 历史任务留档恢复栏（支持一键恢复、右侧 × 删除单条留档，以及展开批量清理）
+    # 历史任务留档下拉栏（点击展开菜单：点击词条直接恢复，点击词条右侧 × 直接删除）
     saved_sessions = _list_session_snapshots(out_dir)
     if saved_sessions:
         with st.container(border=True):
-            sh1, sh2, sh_del, sh3 = st.columns([3.0, 0.9, 0.42, 0.95])
-            sess_labels = [s["label"] for s in saved_sessions]
-            cur_idx = next(
-                (i for i, s in enumerate(saved_sessions) if s["job_id"] == st.session_state.get("job_id")),
-                0,
+            st.caption("历史任务留档（每次生成已自动保存在本地，点开下方列表可点击恢复，或点词条右侧 × 删除）")
+            cur_match = next(
+                (s for s in saved_sessions if s["job_id"] == st.session_state.get("job_id")),
+                saved_sessions[0],
             )
-            picked_label = sh1.selectbox(
-                "历史任务留档（每次生成已自动保存在本地，刷新或重启均可一键恢复）",
-                sess_labels,
-                index=cur_idx,
-                key="history_session_picker",
-            )
-            picked_item = saved_sessions[sess_labels.index(picked_label)]
-            sh2.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-            if sh2.button("恢复留档", width="stretch", key="restore_sess_btn"):
-                _restore_session_snapshot(picked_item["data"])
-                st.toast(f"已恢复历史留档：{picked_item['label']}")
-                st.rerun()
-            sh_del.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-            if sh_del.button("×", width="stretch", key="del_picked_sess_btn", help="删除当前选中的历史留档"):
-                Path(picked_item["path"]).unlink(missing_ok=True)
-                st.toast(f"已删除留档：{picked_item['label']}")
-                st.rerun()
-            sh3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-            if sh3.button("＋ 新建任务", width="stretch", key="new_task_top_bar"):
+            sh_pop, sh_new = st.columns([4.1, 1.1])
+            with sh_pop:
+                pop_label = f"{cur_match['label']}（共 {len(saved_sessions)} 条）" if len(saved_sessions) > 1 else cur_match["label"]
+                with st.popover(pop_label, width="stretch"):
+                    for s_item in saved_sessions:
+                        row_l, row_x = st.columns([9.2, 0.8], gap="small")
+                        is_cur = s_item["job_id"] == st.session_state.get("job_id")
+                        item_text = f"● {s_item['label']}" if is_cur else s_item["label"]
+                        if row_l.button(
+                            item_text,
+                            key=f"pop_open_{s_item['job_id']}",
+                            type="tertiary",
+                            width="stretch",
+                        ):
+                            _restore_session_snapshot(s_item["data"])
+                            st.toast(f"已恢复历史留档：{s_item['label']}")
+                            st.rerun()
+                        if row_x.button(
+                            "×",
+                            key=f"pop_del_{s_item['job_id']}",
+                            type="tertiary",
+                            help="删除此条历史留档",
+                            width="stretch",
+                        ):
+                            Path(s_item["path"]).unlink(missing_ok=True)
+                            st.toast(f"已删除留档：{s_item['label']}")
+                            st.rerun()
+            if sh_new.button("＋ 新建任务", width="stretch", key="new_task_top_bar"):
                 _reset_agent_flow()
                 st.rerun()
-
-            if len(saved_sessions) > 1:
-                with st.expander(f"展开管理全部留档（共 {len(saved_sessions)} 条，点击右侧 × 快速清理）", expanded=False):
-                    for s_item in saved_sessions:
-                        rc_txt, rc_open, rc_x = st.columns([4.2, 0.85, 0.4])
-                        rc_txt.markdown(f"<div style='padding-top:6px;font-size:13px;'>{s_item['label']}</div>", unsafe_allow_html=True)
-                        if rc_open.button("恢复", key=f"open_sess_{s_item['job_id']}", width="stretch"):
-                            _restore_session_snapshot(s_item["data"])
-                            st.toast(f"已恢复：{s_item['label']}")
-                            st.rerun()
-                        if rc_x.button("×", key=f"del_sess_{s_item['job_id']}", help="删除此条留档", width="stretch"):
-                            Path(s_item["path"]).unlink(missing_ok=True)
-                            st.toast(f"已删除：{s_item['label']}")
-                            st.rerun()
         st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
 
     # 顶部动态进度轨：严格只呈现「已发生 + 当前所在」节点，绝不剧透未开始步骤！
