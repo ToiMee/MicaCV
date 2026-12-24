@@ -208,3 +208,58 @@ def tailor_resume_md(
         "anti_hallucination_audit": guardrail,
         "stats": stats,
     }
+
+
+def refine_resume_with_critique(
+    v1_body_md: str,
+    approved_fixes: list[dict],
+    source_cards: list[dict],
+    jd_text: str,
+    language: str = "ZH",
+    provider: str = "deepseek",
+) -> dict:
+    """
+    有界 1 轮精修（Bounded Self-Refinement, max_rounds=1）：
+    仅按用户勾选批准的毒舌建议定向修订 V1 初稿，严防裁判把模型逼出幻觉，
+    修订后立即复跑 0 LLM 成本确定性反幻觉 Diff 校验。
+    """
+    truth_ledger = _format_cards_as_truth_ledger(source_cards)
+    fixes_text = "\n".join(
+        f"- 硬伤：{item['issue']}\n  批准改法：{item['fix']}"
+        for item in approved_fixes
+    )
+    lang_note = "使用简洁专业的中文输出" if language.upper() == "ZH" else "Output in crisp, ATS-friendly English"
+
+    prompt = f"""你是 MicaCV 零幻觉定向精修引擎。请严格基于下方【用户批准采纳的修订意见】，对【V1 简历正文】进行**唯一 1 轮精准优化**，输出改进后的纯净 Markdown 简历正文（不要输出顾问批注区，不要输出额外解释）。
+
+【绝对反幻觉红线 — 防止被毒舌建议逼出造假！】
+1. **绝不因裁判催促“缺数据”而编造任何事实库里不存在的数字、百分比、用户量或时间！** 如果某条建议希望补充数字但下方【唯一事实库】里没有对应数据，请改为强化痛点、方案取舍与业务迁移逻辑的清晰度，严禁虚构数字！
+2. **绝不塞入事实库里不存在的硬技术栈/工具词！**
+3. 保持一页纸紧凑篇幅，保留原有的 `[溯源: ...]` 标签，{lang_note}。
+
+【用户批准采纳的修订意见】
+{fixes_text}
+
+【目标岗位 JD】
+{jd_text}
+
+【唯一事实库（Truth Ledger — 唯一允许使用的事实来源）】
+{truth_ledger}
+
+【V1 简历正文】
+{v1_body_md}
+"""
+    res = call_llm(
+        prompt=prompt,
+        system_prompt="你是严谨的零幻觉简历精修专家，只按用户批准的意见优化表达与聚焦度，绝不被压力逼出编造数字或技能。",
+        provider=provider,
+        temperature=0.2,
+    )
+    refined_body = _split_resume_and_advisor_notes(res["text"])[0]
+    guardrail = verify_anti_hallucination(refined_body, source_cards)
+    stats = {k: v for k, v in res.items() if k != "text"}
+    return {
+        "refined_body_md": refined_body,
+        "anti_hallucination_audit": guardrail,
+        "stats": stats,
+    }

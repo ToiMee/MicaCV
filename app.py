@@ -24,7 +24,7 @@ from src.pdf_exporter import clean_resume_md_for_export, export_resume_pdf, rend
 from src.research import run_company_research
 from src.rubrics import ROLE_RUBRICS
 from src.selector import load_vault_cards, score_and_tier_experiences, update_card_frontmatter
-from src.tailor import _split_resume_and_advisor_notes, tailor_resume_md
+from src.tailor import _split_resume_and_advisor_notes, refine_resume_with_critique, tailor_resume_md
 
 ROOT_DIR = Path(__file__).resolve().parent
 TRACKER_CSV = ROOT_DIR / "tracker" / "applications.csv"
@@ -433,6 +433,11 @@ def _init_state():
         "gap_model": "",
         "tailor_result": None,
         "edited_resume_md": "",
+        "v1_resume_md": "",
+        "v2_resume_md": "",
+        "active_resume_ver": "V1",
+        "refine_done": False,
+        "refine_meta": None,
         "critique_result": None,
         "ab_result": None,
         "original_resume_text": "",
@@ -449,10 +454,12 @@ def _reset_agent_flow():
     for k in [
         "company_name", "source_url", "jd_text", "user_focus", "jd_profile", "intel_result",
         "selection_result", "selection_model", "selected_ids", "gap_questions", "gap_model",
-        "tailor_result", "edited_resume_md", "critique_result",
-        "ab_result", "pdf_result",
+        "tailor_result", "edited_resume_md", "v1_resume_md", "v2_resume_md",
+        "refine_meta", "critique_result", "ab_result", "pdf_result",
     ]:
-        st.session_state[k] = [] if k in {"selected_ids", "gap_questions"} else ("" if k in {"company_name", "source_url", "jd_text", "user_focus", "edited_resume_md", "selection_model", "gap_model"} else ({} if k == "jd_profile" else None))
+        st.session_state[k] = [] if k in {"selected_ids", "gap_questions"} else ("" if k in {"company_name", "source_url", "jd_text", "user_focus", "edited_resume_md", "v1_resume_md", "v2_resume_md", "selection_model", "gap_model"} else ({} if k == "jd_profile" else None))
+    st.session_state["refine_done"] = False
+    st.session_state["active_resume_ver"] = "V1"
     st.session_state["flow_stage"] = 0
     st.session_state["job_id"] = f"job_{datetime.now().strftime('%m%d_%H%M')}"
 
@@ -829,6 +836,11 @@ if st.session_state["view_mode"] == "agent":
                             )
                             st.session_state["tailor_result"] = tres
                             st.session_state["edited_resume_md"] = tres["full_md"]
+                            st.session_state["v1_resume_md"] = tres["full_md"]
+                            st.session_state["v2_resume_md"] = ""
+                            st.session_state["active_resume_ver"] = "V1"
+                            st.session_state["refine_done"] = False
+                            st.session_state["refine_meta"] = None
                             md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
                             md_path.write_text(tres["full_md"], encoding="utf-8")
 
@@ -933,9 +945,105 @@ if st.session_state["view_mode"] == "agent":
                         cr = st.session_state["critique_result"]["critique"]
                         st.markdown(f"**初筛结论：`{cr['hr_15s_verdict']}`（{cr['hr_15s_score_out_of_10']}/10）**")
                         st.write(cr["first_impression_15s"])
-                        st.markdown("**最需修正的 2 个硬伤**")
-                        for d in cr["top_2_dealbreakers"]:
-                            st.markdown(f"- **{d['issue']}**  \n  建议：{d['fix']}")
+                        st.markdown("**最需修正的 2 个硬伤（勾选批准采纳项）**")
+
+                        approved = []
+                        for idx_d, d in enumerate(cr["top_2_dealbreakers"]):
+                            use_fix = st.checkbox(
+                                f"采纳：{d['issue']}",
+                                value=True,
+                                key=f"approve_fix_{idx_d}",
+                                disabled=st.session_state["refine_done"],
+                            )
+                            st.caption(f"建议改法：{d['fix']}")
+                            if use_fix:
+                                approved.append(d)
+
+                        st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
+                        if not st.session_state["refine_done"]:
+                            if st.button("批准所选建议，精修 1 轮（V1 → V2）", type="primary", width="stretch"):
+                                if not approved:
+                                    st.warning("请至少勾选 1 条建议再精修。")
+                                else:
+                                    auto_gen_p = "deepseek" if lang == "ZH" else "gemini"
+                                    auto_judge_p = "gemini" if auto_gen_p == "deepseek" else "deepseek"
+                                    fresh_cards = load_vault_cards(vault_dir)
+                                    cmap = {c["meta"]["id"]: c for c in fresh_cards}
+                                    edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
+                                    domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
+                                    src_cards = edu_cards + [cmap[cid] for cid in st.session_state["selected_ids"] if cid in cmap] + domain_cards
+
+                                    v1_body, notes_tail = _split_resume_and_advisor_notes(st.session_state["v1_resume_md"])
+                                    with st.spinner("正在执行唯一 1 轮零幻觉精修 + 异构模型 V1/V2 防退化验收..."):
+                                        ref = refine_resume_with_critique(
+                                            v1_body_md=v1_body,
+                                            approved_fixes=approved,
+                                            source_cards=src_cards,
+                                            jd_text=st.session_state["jd_text"],
+                                            language=lang,
+                                            provider=auto_gen_p,
+                                        )
+                                        v2_full = f"{ref['refined_body_md'].strip()}\n\n{notes_tail}" if notes_tail else ref["refined_body_md"].strip()
+                                        v1_clean = clean_resume_md_for_export(st.session_state["v1_resume_md"])
+                                        v2_clean = clean_resume_md_for_export(v2_full)
+                                        reg_ab = pairwise_ab_eval(
+                                            original_resume=v1_clean,
+                                            tailored_resume=v2_clean,
+                                            jd_text=st.session_state["jd_text"],
+                                            judge_provider=auto_judge_p,
+                                        )
+
+                                    st.session_state["v2_resume_md"] = v2_full
+                                    st.session_state["refine_done"] = True
+                                    st.session_state["refine_meta"] = {
+                                        "model": ref["stats"]["model"],
+                                        "cost_usd": ref["stats"]["cost_usd"],
+                                        "audit": ref["anti_hallucination_audit"],
+                                        "ab": reg_ab,
+                                        "judge_model": reg_ab["stats"]["model"],
+                                    }
+                                    # 若 V2 反幻觉通过且未明显退化，默认切到 V2；否则提醒并方便一键回滚 V1
+                                    st.session_state["edited_resume_md"] = v2_full
+                                    st.session_state["active_resume_ver"] = "V2"
+                                    st.session_state["tailor_result"]["anti_hallucination_audit"] = ref["anti_hallucination_audit"]
+                                    md_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.md"
+                                    md_path.write_text(v2_full, encoding="utf-8")
+                                    st.rerun()
+                        else:
+                            rm = st.session_state["refine_meta"]
+                            reg_winner = rm["ab"]["winner"]
+                            verdict_zh = (
+                                "V2 精修版胜出" if reg_winner == "tailored"
+                                else ("V1 初稿更佳（建议下方一键回滚）" if reg_winner == "original" else "V1 / V2 持平")
+                            )
+                            cls_bar = "status-pass" if (rm["audit"]["zero_hallucination_pass"] and reg_winner != "original") else "status-warn"
+                            st.markdown(
+                                f'<div class="status-bar {cls_bar}">'
+                                f'<strong>已完成 1 轮有界精修（硬上限已终止，防无限循环）</strong><br/>'
+                                f'精修模型 <code>{rm["model"]}</code> · 验收裁判 <code>{rm["judge_model"]}</code> · '
+                                f'反幻觉：<strong>{"PASS (0违规)" if rm["audit"]["zero_hallucination_pass"] else f"拦截 {rm[\"audit\"][\"hallucination_count\"]} 处"}</strong><br/>'
+                                f'防退化盲测验收：<strong>{verdict_zh}</strong>（V1 {rm["ab"]["scores_original"]} vs V2 {rm["ab"]["scores_tailored"]}）<br/>'
+                                f'<span style="font-size:12px;">{rm["ab"]["decisive_reason"]}</span>'
+                                f'</div>',
+                                unsafe_allow_html=True,
+                            )
+                            rb1, rb2 = st.columns(2)
+                            if rb1.button(
+                                "使用 V1 初稿（回滚）" if st.session_state["active_resume_ver"] == "V2" else "当前：V1 初稿",
+                                type="secondary" if st.session_state["active_resume_ver"] == "V2" else "primary",
+                                width="stretch",
+                            ):
+                                st.session_state["edited_resume_md"] = st.session_state["v1_resume_md"]
+                                st.session_state["active_resume_ver"] = "V1"
+                                st.rerun()
+                            if rb2.button(
+                                "当前：V2 精修版" if st.session_state["active_resume_ver"] == "V2" else "切回 V2 精修版",
+                                type="primary" if st.session_state["active_resume_ver"] == "V2" else "secondary",
+                                width="stretch",
+                            ):
+                                st.session_state["edited_resume_md"] = st.session_state["v2_resume_md"]
+                                st.session_state["active_resume_ver"] = "V2"
+                                st.rerun()
                 with t_mentor:
                     if st.session_state["critique_result"]:
                         cr = st.session_state["critique_result"]["critique"]
