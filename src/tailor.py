@@ -1,0 +1,200 @@
+"""
+MicaCV | Step 4：零幻觉定向简历重构 + 确定性反幻觉 Diff 校验器
+AI PM 核心设计：
+1. Markdown-First + 中/英双语：所有中间定制版本一律先输出纯净 .md，最终人工确认后再导 PDF。
+2. 纯净正文 + 文末顾问批注（用户拍板方案 A）：简历正文绝不编造数字、绝不插入碍眼占位符；
+   针对缺少量化指标的原始卡片，在文末单列「可补充量化建议清单」引导用户补充真实数据。
+3. 确定性反幻觉校验器（0 大模型成本）：逐项比对生成简历 vs 原始事实库卡片，
+   自动拦截 AI 擅自脑补的「数字/百分比」和「未出现过的硬技术栈」，守死零吹牛红线！
+"""
+
+import re
+from src.llm_client import call_llm
+from src.rubrics import build_rubric_guidance
+
+# 高风险硬技能/工具词典（用于确定性校验 AI 是否擅自塞入用户原始库中不存在的技能）
+HARD_SKILL_LEXICON = [
+    "Kubernetes", "K8s", "Docker", "PyTorch", "TensorFlow", "Spark", "Hadoop", "Kafka",
+    "Milvus", "Pinecone", "FAISS", "LangChain", "LangGraph", "LlamaIndex", "vLLM",
+    "SFT", "LoRA", "RLHF", "DPO", "RAG", "Fine-tuning", "微调",
+    "SQL", "MySQL", "PostgreSQL", "Redis", "MongoDB",
+    "Python", "Java", "C++", "Go", "Rust", "TypeScript", "JavaScript", "React", "Vue",
+    "GeoPandas", "ArcGIS", "QGIS", "Scikit-learn", "Pandas", "Tableau", "PowerBI",
+    "Figma", "Axure", "Jira", "Mixpanel", "Amplitude", "A/B测试", "A/B Testing",
+    "Chrome Extension", "GitHub", "Excel",
+]
+
+# 提取商业/量化指标数字（排除常见年份 2019-2030 与日期格式）
+METRIC_NUM_PATTERN = re.compile(
+    r"(?<!\d)(?:HK\$\s*\d+(?:\.\d+)?|\$\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:%|％|倍|万|萬|千|亿|k\+|M\+|名|人|份|家|个|區|区|天|小时|ms|s|star|stars))",
+    re.IGNORECASE,
+)
+
+
+def _format_cards_as_truth_ledger(cards: list[dict]) -> str:
+    """将入选的本地原子卡片拼接为结构化唯一事实源（Truth Ledger）。"""
+    blocks = []
+    for idx, c in enumerate(cards, 1):
+        m = c["meta"]
+        blocks.append(
+            f"### [卡片 {idx} | id={m['id']}]\n"
+            f"- 标题: {m.get('title')}\n"
+            f"- 分类: {m.get('category')} | 机构: {m.get('org')} | 角色: {m.get('role')} | 时间: {m.get('period')}\n"
+            f"- 已核实技能 (verified_skills): {m.get('verified_skills', [])}\n"
+            f"- 已核实数字 (verified_metrics): {m.get('verified_metrics', [])}\n"
+            f"- 原始事实正文:\n{c['body']}\n"
+        )
+    return "\n".join(blocks)
+
+
+def _split_resume_and_advisor_notes(full_md: str) -> tuple[str, str]:
+    """拆分「纯净定制简历正文」与「文末 MicaCV 顾问批注区」，确保反幻觉校验聚焦在可投递简历正文。"""
+    marker = "## 🧭 MicaCV 顾问批注区"
+    en_marker = "## 🧭 MicaCV Advisor Notes"
+    for m in (marker, en_marker):
+        if m in full_md:
+            idx = full_md.index(m)
+            return full_md[:idx].strip(), full_md[idx:].strip()
+    return full_md.strip(), ""
+
+
+def verify_anti_hallucination(tailored_full_md: str, source_cards: list[dict]) -> dict:
+    """
+    确定性反幻觉 Diff 校验器（0 大模型调用）：
+    仅扫描「纯净定制简历正文」，与入选原始卡片的唯一事实库逐项比对：
+      1. 脑补数字检测：简历正文出现了任何原始卡片里不存在的量化数字/百分比；
+      2. 虚构硬技能检测：简历正文偷偷塞进了原始卡片里根本没出现过的高风险技术词。
+    """
+    resume_body, _ = _split_resume_and_advisor_notes(tailored_full_md)
+
+    # 构建原始事实库全量文本池（用于比对）
+    source_corpus_parts = []
+    for c in source_cards:
+        m = c["meta"]
+        source_corpus_parts.append(str(m.get("title", "")))
+        source_corpus_parts.append(" ".join(str(x) for x in m.get("verified_skills", [])))
+        source_corpus_parts.append(" ".join(str(x) for x in m.get("verified_metrics", [])))
+        source_corpus_parts.append(c["body"])
+    source_corpus = "\n".join(source_corpus_parts)
+    source_lower = source_corpus.lower()
+
+    # 1. 检测脑补数字（提取数字核心值，如 "25%" -> "25" 是否在原事实库出现）
+    hallucinated_numbers = []
+    # 剔除 Markdown 溯源注释/链接干扰
+    clean_body = re.sub(r"\[溯源:[^\]]+\]", "", resume_body)
+    clean_body = re.sub(r"https?://\S+", "", clean_body)
+    for m in METRIC_NUM_PATTERN.finditer(clean_body):
+        token = m.group().strip()
+        num_core = re.search(r"\d+(?:\.\d+)?", token).group()
+        # 跳过纯年份数字（2020-2030）以及 "0到1" / "0-1" 常见产品惯用表达
+        if num_core.isdigit() and 2018 <= int(num_core) <= 2030:
+            continue
+        if token in {"1个", "1名"} and "0" in clean_body[max(0, m.start() - 5):m.end() + 5]:
+            continue
+        if num_core not in source_corpus:
+            if token not in hallucinated_numbers:
+                hallucinated_numbers.append(token)
+
+    # 2. 检测虚构硬技能（词典中出现在正文但未出现在原始事实库的技能词）
+    hallucinated_skills = []
+    body_lower = clean_body.lower()
+    for skill in HARD_SKILL_LEXICON:
+        sk_lower = skill.lower()
+        # 英文词用单词边界防止子串误伤（如 "Go" 误伤 "Google"）
+        if re.fullmatch(r"[a-zA-Z0-9\+\-\.\/# ]+", skill):
+            pattern = re.compile(rf"(?<![a-zA-Z0-9]){re.escape(sk_lower)}(?![a-zA-Z0-9])")
+            in_body = bool(pattern.search(body_lower))
+            in_source = bool(pattern.search(source_lower))
+        else:
+            in_body = sk_lower in body_lower
+            in_source = sk_lower in source_lower
+
+        if in_body and not in_source:
+            hallucinated_skills.append(skill)
+
+    total_violations = len(hallucinated_numbers) + len(hallucinated_skills)
+    return {
+        "zero_hallucination_pass": total_violations == 0,
+        "hallucination_count": total_violations,
+        "hallucinated_numbers": hallucinated_numbers,
+        "hallucinated_skills": hallucinated_skills,
+    }
+
+
+def tailor_resume_md(
+    selected_cards: list[dict],
+    education_cards: list[dict],
+    jd_text: str,
+    intel_summary: str = "",
+    role_key: str = "ai_pm",
+    domain_focus: str = "",
+    language: str = "ZH",
+    provider: str = "deepseek",
+) -> dict:
+    """
+    执行 Step 4：基于双轴标杆范式 + 团队情报 + 唯一事实库，生成 Markdown 定制简历与顾问批注，
+    并自动跑确定性反幻觉 Diff 校验器。
+    """
+    all_source_cards = education_cards + selected_cards
+    has_direct_internship = any(c["meta"].get("category") == "internship" for c in selected_cards)
+    rubric_text = build_rubric_guidance(
+        role_key=role_key,
+        domain_focus=domain_focus,
+        has_direct_internship=has_direct_internship,
+    )
+    truth_ledger = _format_cards_as_truth_ledger(all_source_cards)
+
+    lang_instruction = (
+        "请使用专业、地道的**中文**撰写简历（保留必要英文技术专有名词）。顾问批注标题必须严格使用 `## 🧭 MicaCV 顾问批注区`。"
+        if language.upper() == "ZH"
+        else "Write the resume in crisp, ATS-friendly **English** using strong action verbs (Google XYZ style). Use exact heading `## 🧭 MicaCV Advisor Notes` for the bottom notes section."
+    )
+
+    prompt = f"""你是 MicaCV 零幻觉定制简历架构师。请严格基于下方【唯一事实库（Truth Ledger）】，结合【目标岗位 JD】、【团队隐性偏好情报】与【双轴标杆范式】，输出一份**一页纸密度、纯净可直接微调的 Markdown 定制简历**。
+
+【绝对红线 — 违背任意一条即判定失败】
+1. **严禁脑补任何数字/指标**：简历正文中**绝对不许**出现唯一事实库里没有的任何百分比、用户数、金额、时间降幅或规模数字！如果某张卡片 `verified_metrics` 为空，就用扎实的“痛点→方案取舍→真实交付形态”写清楚，**严禁在简历正文里塞 `[待补充]` 占位符**，把可补充量化建议放到文末的顾问批注区！
+2. **严禁虚构硬技能**：简历正文中**绝对不许**添加唯一事实库里没出现过的技术栈或工具词（例如原库没写 RAG / SFT / A/B测试 / Figma / K8s，就绝不能写进技能栏或经历正文；JD 要求但原库缺失的能力，统一放进文末批注区的「硬缺口与面试应对建议」）。
+3. **保留排序与溯源指针**：严格按照【唯一事实库】里入选经历的先后顺序排版，每段经历标题末尾用轻量化标签标出溯源卡片，如 `[溯源: exp_02_mica_space]`。
+4. **跨岗/无实习合法重构**：不改变任何事实，但用目标岗位 HR 一眼看懂的“问题驱动 + 方案取舍 + 交付闭环”专业语态重写，剥离原领域的冗余细节。
+5. {lang_instruction}
+
+请严格按以下两部分输出：
+- **第一部分：纯净定制简历正文（Markdown）**（包含：求职意向与核心定位 2 句话、教育背景、核心项目/实习经历、已核实技能）
+- **第二部分：`## 🧭 MicaCV 顾问批注区`（英文版用 `## 🧭 MicaCV Advisor Notes`）**，包含 4 小节：
+  1. **排序与迁移意图说明**（解释为何把第 1 段经历置顶、以及非垂直经历如何向目标岗迁移）；
+  2. **可补充量化建议清单**（针对 `verified_metrics` 较薄的卡片，提示用户自己还能补充哪些真实数据）；
+  3. **硬缺口（Gap）与面试诚实应对建议**（列出 JD 要求但事实库缺失的硬技能，绝不造假写入简历，给出诚实应对思路）；
+  4. **导出 PDF 前人工终审清单**。
+
+{rubric_text}
+
+【目标岗位 JD】
+{jd_text}
+
+【Step 2 团队隐性偏好情报摘要】
+{intel_summary[:1500]}
+
+【唯一事实库（Truth Ledger — 唯一允许使用的事实来源）】
+{truth_ledger}
+"""
+
+    res = call_llm(
+        prompt=prompt,
+        system_prompt="你是绝对忠实于事实的顶级简历重构顾问，擅长 Google XYZ 写法，绝不编造任何不存在的数字或硬技能。",
+        provider=provider,
+        temperature=0.2,
+    )
+    stats = {k: v for k, v in res.items() if k != "text"}
+    guardrail = verify_anti_hallucination(res["text"], all_source_cards)
+
+    return {
+        "language": language.upper(),
+        "role_key": role_key,
+        "domain_focus": domain_focus,
+        "full_md": res["text"],
+        "resume_body_md": _split_resume_and_advisor_notes(res["text"])[0],
+        "advisor_notes_md": _split_resume_and_advisor_notes(res["text"])[1],
+        "anti_hallucination_audit": guardrail,
+        "stats": stats,
+    }

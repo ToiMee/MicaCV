@@ -1,2 +1,2 @@
 job_id,company,role,platform,location,language,status,resume_md_path,resume_pdf_path,applied_date,funnel_notes
-sample_001,腾讯 IEG,AI产品经理实习生,小红书直推,深圳·前海湾,ZH,已选经历(待重构MD),,,,已确认入选 1 段核心经历，屏蔽 3 段弱相关项
+sample_001,腾讯 IEG,AI产品经理实习生,小红书直推,深圳·前海湾,ZH,简历待确认(MD就绪),outputs/sample_001_resume_zh.md,,,反幻觉=PASS | HR15s=BORDERLINE(6/10) | A/B胜方=tailored
