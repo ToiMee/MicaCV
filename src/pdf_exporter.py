@@ -69,7 +69,7 @@ def clean_resume_md_for_export(full_md: str) -> str:
 
 
 _ENTRY_DATE_RE = re.compile(
-    r"<(p|h3)>(<strong>.+?)(?:\s*[|｜]\s*|\s+)(?=(?:20\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+20\d{2}))([^<]+?)</\1>",
+    r"<(p|h3)>(<strong>(?:(?!</\1>|<p\b|<h[1-6]\b|<ul\b).)+?)(?:\s*[|｜]\s*|\s+)(?=(?:20\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+20\d{2}))([^<]+?)</\1>",
     re.S,
 )
 

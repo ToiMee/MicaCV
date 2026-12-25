@@ -24,9 +24,9 @@ HARD_SKILL_LEXICON = [
     "Chrome Extension", "GitHub", "Excel",
 ]
 
-# 提取商业/量化指标数字（排除常见年份 2018-2030 与日期格式）
+# 提取商业/量化指标数字（排除常见年份 2018-2030 与日期格式，支持千分位逗号如 $2,100）
 METRIC_NUM_PATTERN = re.compile(
-    r"(?<!\d)(?:HK\$\s*\d+(?:\.\d+)?|\$\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:%|％|倍|万|萬|千|亿|k\+|M\+|名|人|份|家|个月|个|區|区|周|天|小时|ms|s|star|stars))",
+    r"(?<!\d)(?:HK\$\s*\d+(?:,\d{3})*(?:\.\d+)?|\$\s*\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|％|倍|万|萬|千|亿|k\+|M\+|名|人|份|家|个月|个|區|区|周|天|小时|ms|s|star|stars))",
     re.IGNORECASE,
 )
 
@@ -56,28 +56,30 @@ UNIT_GROUPS = [
     {"份"},
     {"家"},
     {"个", "处", "单", "条"},
-    {"$", "hk$"},
+    {"$", "hk$", "美元", "usd"},
 ]
 
 
 def _unit_compatible_in_source(num_core: str, unit_raw: str, source_corpus: str) -> bool:
     """要求数字与语义兼容单位在原始事实库中同时贴近出现，杜绝 3% 误放行 3天 / 6个佛龛误放行 6个月。"""
+    num_plain = num_core.replace(",", "")
+    source_norm = re.sub(r"(?<=\d),(?=\d{3}\b)", "", source_corpus)
     u = unit_raw.strip().lower()
     if not u:
-        return num_core in source_corpus
+        return num_plain in source_norm
     allowed_units = {u}
     for grp in UNIT_GROUPS:
         if u in grp:
             allowed_units = grp
             break
-    for m in re.finditer(rf"(?<!\d){re.escape(num_core)}(?!\d)", source_corpus):
-        line_start = source_corpus.rfind("\n", 0, m.start()) + 1
-        line_end = source_corpus.find("\n", m.end())
+    for m in re.finditer(rf"(?<!\d){re.escape(num_plain)}(?!\d)", source_norm):
+        line_start = source_norm.rfind("\n", 0, m.start()) + 1
+        line_end = source_norm.find("\n", m.end())
         if line_end == -1:
-            line_end = len(source_corpus)
+            line_end = len(source_norm)
         # 仅在同行且紧邻数字的 5 字符内匹配单位，绝不跨行误认
-        left_seg = source_corpus[max(line_start, m.start() - 4): m.start()].lower()
-        right_seg = source_corpus[m.end(): min(line_end, m.end() + 5)].lower()
+        left_seg = source_norm[max(line_start, m.start() - 4): m.start()].lower()
+        right_seg = source_norm[m.end(): min(line_end, m.end() + 5)].lower()
         window = left_seg + right_seg
         if any(au in window for au in allowed_units):
             return True
@@ -151,11 +153,12 @@ def verify_anti_hallucination(
     clean_body = re.sub(r"https?://\S+", "", clean_body)
     for m in METRIC_NUM_PATTERN.finditer(clean_body):
         token = m.group().strip()
-        num_m = re.search(r"\d+(?:\.\d+)?", token)
+        num_m = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", token)
         num_core = num_m.group()
+        num_plain = num_core.replace(",", "")
         unit_part = token.replace(num_core, "").strip()
         # 跳过纯年份数字（2018-2030）以及 "0到1" / "0-1" 常见产品惯用表达
-        if num_core.isdigit() and 2018 <= int(num_core) <= 2030:
+        if num_plain.isdigit() and 2018 <= int(num_plain) <= 2030:
             continue
         if token in {"1个", "1名"} and "0" in clean_body[max(0, m.start() - 5):m.end() + 5]:
             continue
