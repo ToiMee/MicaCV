@@ -15,22 +15,23 @@
 
 ```mermaid
 flowchart TD
-    A["旧简历 (.pdf/.md/.txt)<br/>+ 持久化个人资料/中文证件照"] --> S1["Step 1: 冷启动拆解 (DeepSeek)<br/>本地 YAML Markdown 原子卡片<br/>(V1 兼容 Obsidian · 隐私零上传)"]
-    B["任意平台中/英文 JD<br/>或 多张招聘截图 (Gemini MLLM 识图)"] --> S2["Step 2: 三层情报尽调<br/>Gemini Lite 规划 + 联网检索 + DeepSeek 综合<br/>L1 公司文化 / L2 业务线 / L3 具体项目线索"]
+    A["旧简历 (.pdf/.md/.txt)<br/>多份自动去重合并 + 分项个人资料/证件照"] --> S1["Step 1: 冷启动拆解与卡片管理 (DeepSeek)<br/>本地 YAML Markdown 原子卡片 + 手动合并<br/>(兼容 Obsidian · 个人资料与漏斗全本地隔离)"]
+    B["任意平台中/英文 JD<br/>剪贴板一键贴图 / 上传截图 (Gemini MLLM)"] --> S2["Step 2: 三层情报尽调 + 截止日期提取<br/>Gemini Lite 规划 + 短词拓宽重搜 + DeepSeek 综合<br/>L1 公司文化 / L2 业务线 / L3 具体项目线索"]
     S2 --> G1["确定性规则硬校验<br/>1. 硬注入免责声明 2. URL+年份核验<br/>3. L3 涉密留白 → 自动转 3 条面试反问"]
-    S1 --> S3["Step 3 & 3.5: 唯一 HITL 人工确认节点<br/>is_core 加权 + 三级透明分层(默认选前6) + 一键跳过记忆<br/>对照「三支柱 Profile」主动缺口采访并自动回写事实库"]
+    S1 --> S3["Step 3 & 3.5: 唯一 HITL 人工确认节点<br/>is_core 加权 + 透明分层(强推荐/备选, 默认选前6)<br/>按题独立选择是否带日期沉淀入库(支持事实库单条撤回)"]
     G1 --> S3
-    S3 --> S4["Step 4: 双轴范式零幻觉重构 (MD-First)<br/>6大职能骨架 × 自定义垂直行业语境<br/>中文自动路由 DeepSeek / 英文自动路由 Gemini"]
+    S3 --> S4["Step 4: 双轴范式零幻觉重构 (MD-First)<br/>7大职能骨架 × 自定义垂直行业语境<br/>固定黄金结构: 个人简介 → 教育 → 经历 → 技能"]
     S4 --> G2["确定性反幻觉 Diff 校验器 (0 LLM 成本)<br/>比对唯一事实库：拦截脑补数字与虚构硬技能"]
-    G2 --> S5["Step 5: 跨模型毒舌评审 + 有界 1 轮精修<br/>异构裁判: 15s HR速扫 + Mentor 3追问<br/>用户批准精修(max=1) → V1/V2 防退化盲测 Smart Default 自动回退"]
-    S5 --> S6["Step 6: 实时 A4 纸面预览 · 导出 PDF · 投递漏斗<br/>中文右上角证件照 / 英文强制无照 + 页数巡检<br/>自动按 公司_岗位_日期 命名 + 可点击来源网址漏斗表"]
+    G2 --> S5["Step 5: 跨模型毒舌评审 + 有界 1 轮精修<br/>异构裁判: 15s HR速扫 + Mentor 3追问<br/>V1→V2 精修 + 防退化盲测 Smart Default 自动回退"]
+    S5 --> S6["Step 6: V1/V2 并排对比 · 在线改稿 · 导出 A4 PDF<br/>实时联动 A4 预览 + .md/.pdf 透明路径与下载<br/>中文右上角证件照 / 英文强制无照 + 隐私隔离漏斗表"]
 ```
 
-### ✨ 核心交互与工程亮点（V1.1）
-- **渐进式 2-Click 自主 Agent 画布**：无侧边栏极简点阵纸面 UI + 顶栏无框细下划线三分区；未开始步骤不提前剧透，全程仅需用户介入 2 次（贴 JD/传截图启动 + 唯一 HITL 确认点），每步自动按最优模型分工并在卡片右上角透明标注执行模型与容灾状态。
-- **原生多模态 MLLM 招聘截图识图**：针对小红书内推图、BOSS 直聘小程序等无法复制文字的场景，路由至 Gemini 多模态直接批量提取公司名与完整中/英文 JD（实测 ~2.4s，支持自动容灾）。
-- **有界 1 轮反思精修与防退化保护（Bounded Critique-Refine）**：允许用户勾选批准毒舌建议触发严格上限 1 轮的 V1→V2 精修（杜绝无限反思循环与逼出幻觉），精修后强制复跑反幻觉校验 + V1/V2 异构盲测验收，采用 **Smart Default**（V2 退化或违规自动回退 V1 并显式弹窗告知原因，同时保留人工切换逃生舱）。
-- **长期个人资料与跨境排版规范**：姓名、联系方式与中文证件照持久化存于本地 `vault/personal/`（已被 `.gitignore` 严格隔离），导出 PDF 自动带出并实时呈现 A4 纸面预览；英文版自动遵循海外/外企 ATS 规范隐藏照片。
+### ✨ 核心交互与工程亮点（V1.2）
+- **无侧边栏渐进式画布 & 后台异步不中断**：极简点阵暖纸画布 + 顶栏无框细下划线三分区（任务画布 / 事实库 / 投递漏斗）；所有耗时 Agent 流水线运行在独立后台线程，等待期间可自由切换查看漏斗或事实库，绝不中断任务；每次关键节点自动本地留档，支持顶部浮层下拉框一键恢复或点击词条右侧 `×` 清理废弃任务。
+- **Windows 剪贴板一键贴图 + 多模态 JD 识图**：针对小红书内推图、BOSS 直聘等禁止复制页面，截完图直接点击「从剪贴板粘贴截图」（支持长 JD 连贴多张与拖拽上传），路由至 Gemini MLLM 自动提取公司名与完整中/英文 JD（实测 ~2.4s）。
+- **防脏库的可回退事实库（Truth Ledger）**：支持多份旧简历自动去重无损融合、同公司两段实习手动合并；主动缺口采访采用**每题独立 opt-in 沉淀**（默认仅用于本次简历），勾选入库则仅带纯日期（`- [YYYY-MM-DD]`）原位追加回对应老卡片、绝不夹带 JD 文本，并在事实库提供单条 `× 撤回`（自动联动清理对应指标）。
+- **有界 1 轮反思精修 + V1/V2 并排对比在线改稿**：勾选批准毒舌建议触发严格上限 1 轮的 V1→V2 精修，复跑反幻觉校验 + V1/V2 异构盲测验收（采用 Smart Default，V2 退化或违规自动回退 V1 并显式告知）；NODE 05 直接提供 V1/V2 切换、并排原文对比、实时联动右侧 A4 预览的 Markdown 编辑器，以及 `.md` / 1 页纸矢量 `.pdf` 本地路径展示与一键下载。
+- **分项个人资料与端到端隐私隔离**：姓名、电话、邮箱、GitHub、领英、作品集、自媒体链接与中文证件照持久化存于本地 `vault/personal/`，私人投递漏斗独立存于 `outputs/personal/applications.csv`（均已纳入 `.gitignore` & `.dockerignore`，绝不误提交公开仓库）。
 
 ---
 
@@ -79,7 +80,7 @@ flowchart TD
 复制 `.env.example` 为 `.env`，填入 `DEEPSEEK_API_KEY` 与 `GEMINI_API_KEY`（Google AI Studio 免费层即可跑通全流程）。
 
 ### 2. 方式 A：Windows 零命令行一键启动（推荐）
-直接双击项目根目录的 **[`launch_micacv.bat`](launch_micacv.bat)**，浏览器将自动打开 `http://localhost:8501` 进入 5 Tab 可视化工作台！
+直接双击项目根目录的 **[`launch_micacv.bat`](launch_micacv.bat)**，浏览器将自动打开 `http://localhost:8501` 进入无侧边栏渐进式求职画布！
 
 ### 3. 方式 B：Python 本地启动
 ```bash
@@ -99,18 +100,18 @@ docker compose up --build
 
 ```text
 MicaCV/
-├── app.py                     # 5 Tab 本地优先 Streamlit 可视化工作台
+├── app.py                     # 无侧边栏渐进式 Streamlit 画布（后台异步线程 + 实时 A4 预览）
 ├── launch_micacv.bat          # Windows 一键双击启动脚本
 ├── Dockerfile / docker-compose.yml
 ├── docs/PRD.md                # 完整产品需求文档、竞品分析与迭代记录
 ├── src/
-│   ├── llm_client.py          # 跨厂商双模型路由、算力账单与 503/429 自动容灾
-│   ├── ingest.py              # Step 1: 旧简历一键拆解为本地原子 Markdown 卡片
-│   ├── research.py            # Step 2: L1/L2/L3 三层情报尽调 + 确定性来源校验与涉密留白
-│   ├── selector.py            # Step 3: is_core 加权 + 三级透明分层筛选 + 隐式偏好写回
-│   ├── interviewer.py         # Step 3.5: JD 自动定岗 + 主动缺口采访回写本地事实库
-│   ├── rubrics.py             # 6 大职能骨架 × 自定义垂直行业语境双轴标杆范式
-│   ├── tailor.py              # Step 4: 三支柱 Profile + 零幻觉 MD 重构 + 0成本 Diff 校验器
+│   ├── llm_client.py          # 跨厂商双模型路由、MLLM 识图、算力账单与 503/429 自动容灾
+│   ├── ingest.py              # Step 1: 多份旧简历自动去重无损融合拆解为本地原子 Markdown 卡片
+│   ├── research.py            # Step 2: L1/L2/L3 三层情报尽调 + 短词重搜 + 来源校验与涉密留白
+│   ├── selector.py            # Step 3: is_core 加权 + 透明分层筛选 + 隐式跳过记忆
+│   ├── interviewer.py         # Step 3.5: JD 自动定岗 + 按题独立带日期沉淀与单条指标联动撤回
+│   ├── rubrics.py             # 7 大职能骨架（含 AIGC 设计）× 自定义垂直行业语境双轴范式
+│   ├── tailor.py              # Step 4: 三支柱 Profile + 固定黄金版式 + 0成本反幻觉 Diff 校验
 │   ├── evaluator.py           # Step 5: 跨厂商 15s 毒舌初诊 + Mentor 3 追问 + 匿名 A/B 盲测
 │   └── pdf_exporter.py        # Step 6: 确认版 MD 一键渲染 1 页纸 ATS PDF（中照英无照）
 ├── eval/
@@ -119,8 +120,10 @@ MicaCV/
 │   └── benchmark_results.csv  # 原始逐题评测数据
 ├── vault/
 │   ├── sample/                # 公开脱敏演示卡片（含高迷惑性干扰项）
-│   └── personal/              # 🔒 用户个人隐私事实库（已被 .gitignore & .dockerignore 隔离）
-└── tracker/applications.csv   # 全生命周期投递漏斗追踪表
+│   └── personal/              # 🔒 用户个人隐私事实库与个人资料/证件照（git & docker 隔离）
+├── outputs/
+│   └── personal/              # 🔒 个人定制简历、历史留档 _sessions/ 与私人漏斗 applications.csv
+└── tracker/applications.csv   # 公开示例漏斗表（私人投递自动隔离至 outputs/personal/）
 ```
 
 ---
