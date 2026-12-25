@@ -394,6 +394,65 @@ def _compose_contact_line(data: dict) -> str:
     return str(data.get("contact") or "").strip()
 
 
+def _compose_availability_line(data: dict, lang: str = "ZH", job_type: str = "intern") -> str:
+    """当投递类型为「实习」时，将可选的到岗时间/周期/每周天数/意向城市拼成清爽的第二行页眉；正式全职自动隐藏。"""
+    if job_type != "intern":
+        return ""
+    avail = str(data.get("available_from") or "").strip()
+    dur = str(data.get("duration") or "").strip()
+    days = str(data.get("days_per_week") or "").strip()
+    city = str(data.get("target_city") or "").strip()
+    parts = []
+    if avail:
+        parts.append(f"{avail}到岗" if (lang.upper() == "ZH" and "到岗" not in avail) else (f"Available: {avail}" if lang.upper() != "ZH" else avail))
+    dur_days = "，".join(x for x in (dur, days) if x) if lang.upper() == "ZH" else ", ".join(x for x in (dur, days) if x)
+    if dur_days:
+        parts.append(dur_days)
+    if city:
+        parts.append(f"意向{city}" if (lang.upper() == "ZH" and not city.startswith("意向")) else (f"Preferred: {city}" if lang.upper() != "ZH" else city))
+    sep = " ｜ " if lang.upper() == "ZH" else " | "
+    return sep.join(parts)
+
+
+def _auto_fill_profile_from_resume_text(v_dir: Path, raw_text: str):
+    """导入旧简历时，若事实库个人资料中的电话/邮箱/GitHub 仍为空，自动从简历原文补齐（不覆盖已有内容）。"""
+    cur = _load_vault_profile(v_dir)
+    changed = False
+    phone = cur.get("phone", "")
+    email = cur.get("email", "")
+    github = cur.get("github", "")
+    if not email:
+        m_em = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", raw_text)
+        if m_em:
+            email = m_em.group(0)
+            changed = True
+    if not phone:
+        m_ph = re.search(r"(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}|\+?852[\s-]?\d{4}[\s-]?\d{4}", raw_text)
+        if m_ph:
+            phone = m_ph.group(0).strip()
+            changed = True
+    if not github:
+        m_gh = re.search(r"(?:https?://)?github\.com/[A-Za-z0-9_.-]+", raw_text)
+        if m_gh:
+            github = m_gh.group(0).strip()
+            changed = True
+    if changed:
+        _save_vault_profile(
+            v_dir,
+            name=cur.get("name", ""),
+            phone=phone,
+            email=email,
+            github=github,
+            linkedin=cur.get("linkedin", ""),
+            portfolio=cur.get("portfolio", ""),
+            social=cur.get("social", ""),
+            available_from=cur.get("available_from", ""),
+            duration=cur.get("duration", ""),
+            days_per_week=cur.get("days_per_week", ""),
+            target_city=cur.get("target_city", ""),
+        )
+
+
 def _read_clipboard_images() -> list[tuple[bytes, str]]:
     """读取本机 Windows 剪贴板中的截图或复制的图片文件（无需先存桌面再拖拽）。"""
     if ImageGrab is None:
@@ -418,7 +477,7 @@ def _read_clipboard_images() -> list[tuple[bytes, str]]:
 
 
 def _load_vault_profile(v_dir: Path) -> dict:
-    """从当前本地事实库读取持久化个人基础信息（姓名、分项联系方式/个人链接、证件照），免去每次重填。"""
+    """从当前本地事实库读取持久化个人基础信息（姓名、分项联系方式/个人链接、实习到岗信息、证件照），免去每次重填。"""
     p_file = v_dir / "_profile.json"
     data = {
         "name": "",
@@ -428,6 +487,10 @@ def _load_vault_profile(v_dir: Path) -> dict:
         "linkedin": "",
         "portfolio": "",
         "social": "",
+        "available_from": "",
+        "duration": "",
+        "days_per_week": "",
+        "target_city": "",
         "contact": "",
         "photo_filename": "",
         "photo_mime": "image/jpeg",
@@ -458,6 +521,10 @@ def _save_vault_profile(
     linkedin: str = "",
     portfolio: str = "",
     social: str = "",
+    available_from: str = "",
+    duration: str = "",
+    days_per_week: str = "",
+    target_city: str = "",
     contact: str = "",
     photo_bytes: bytes | None = None,
     photo_mime: str = "image/jpeg",
@@ -488,6 +555,10 @@ def _save_vault_profile(
         "linkedin": linkedin.strip(),
         "portfolio": portfolio.strip(),
         "social": social.strip(),
+        "available_from": available_from.strip(),
+        "duration": duration.strip(),
+        "days_per_week": days_per_week.strip(),
+        "target_city": target_city.strip(),
         "photo_filename": photo_filename,
         "photo_mime": saved_mime,
     }
@@ -497,7 +568,7 @@ def _save_vault_profile(
 
 SESSION_PERSIST_KEYS = [
     "flow_stage", "job_id", "company_name", "source_url", "platform",
-    "target_lang", "jd_text", "user_focus", "jd_profile", "intel_result",
+    "target_lang", "job_type", "jd_text", "user_focus", "jd_profile", "intel_result",
     "selection_result", "selection_model", "selected_ids", "gap_questions",
     "gap_answers", "gap_model", "tailor_result", "edited_resume_md",
     "v1_resume_md", "v2_resume_md", "active_resume_ver", "refine_done",
@@ -673,6 +744,7 @@ def _worker_stage2(
     role_key: str,
     domain_focus: str,
     lang: str,
+    job_type: str,
     selected_ids: list,
     answers_payload: list,
     gap_answers: dict,
@@ -730,13 +802,14 @@ def _worker_stage2(
         domain_focus=domain_focus,
         language=lang,
         provider=auto_gen_provider,
+        job_type=job_type,
     )
     md_path = out_dir / f"{job_id}_resume_{lang.lower()}.md"
     md_path.write_text(tres["full_md"], encoding="utf-8")
 
     job["logs"].append("03 · 正在切换异构裁判模型执行 15 秒 HR 速扫与 Mentor 3 追问预测...")
     clean_body = clean_resume_md_for_export(tres["full_md"])
-    cres = critique_resume(clean_body, jd_text, judge_provider=auto_judge_provider)
+    cres = critique_resume(clean_body, jd_text, judge_provider=auto_judge_provider, job_type=job_type)
     ab = None
     if (original_resume_text or "").strip():
         ab = pairwise_ab_eval(
@@ -744,6 +817,7 @@ def _worker_stage2(
             clean_body,
             jd_text,
             judge_provider=auto_judge_provider,
+            job_type=job_type,
         )
 
     audit = tres["anti_hallucination_audit"]
@@ -783,6 +857,7 @@ def _worker_refine(
     job_id: str,
     jd_text: str,
     lang: str,
+    job_type: str,
     approved: list,
     selected_ids: list,
     v1_resume_md: str,
@@ -819,6 +894,7 @@ def _worker_refine(
         tailored_resume=v2_clean,
         jd_text=jd_text,
         judge_provider=auto_judge_p,
+        job_type=job_type,
     )
 
     refine_meta = {
@@ -973,6 +1049,7 @@ def _init_state():
         "source_url": "",
         "platform": "BOSS直聘",
         "target_lang": "ZH",
+        "job_type": "intern",
         "jd_text": "",
         "user_focus": "",
         "jd_profile": {},
@@ -1194,7 +1271,7 @@ if st.session_state["view_mode"] == "agent":
                 f"已就绪本地事实库（{len(cards)} 张卡片）。点击启动后，Agent 将自动完成「JD 定岗 → 三层情报尽调 → 防误选分层筛选 → 生成缺口采访」，仅在需要你拍板时暂停一次。"
             )
 
-            c1, c2, c3 = st.columns([1.3, 1.1, 0.8])
+            c1, c2, c3, c4 = st.columns([1.25, 1.0, 0.85, 0.72])
             st.session_state["company_name"] = c1.text_input(
                 "公司名称 *（必填）",
                 value=st.session_state["company_name"],
@@ -1208,7 +1285,16 @@ if st.session_state["view_mode"] == "agent":
                 st.session_state["platform"] = custom_plat.strip() or "其他"
             else:
                 st.session_state["platform"] = picked_plat
-            st.session_state["target_lang"] = c3.selectbox("目标简历语言", ["ZH", "EN"], index=0)
+            jt_map = {"intern": "实习 (Intern)", "fulltime": "正式全职 (校招/社招)"}
+            jt_keys = ["intern", "fulltime"]
+            cur_jt = st.session_state.get("job_type", "intern")
+            st.session_state["job_type"] = c3.selectbox(
+                "求职类型（决定评审尺度）",
+                jt_keys,
+                index=jt_keys.index(cur_jt) if cur_jt in jt_keys else 0,
+                format_func=lambda k: jt_map[k],
+            )
+            st.session_state["target_lang"] = c4.selectbox("目标简历语言", ["ZH", "EN"], index=0 if st.session_state.get("target_lang", "ZH") == "ZH" else 1)
 
             st.session_state["source_url"] = st.text_input(
                 "来源网址（选填，将存入漏斗表方便一键回跳投递）",
@@ -1495,6 +1581,7 @@ if st.session_state["view_mode"] == "agent":
                                 "role_key": role_key,
                                 "domain_focus": domain_focus,
                                 "lang": lang,
+                                "job_type": st.session_state.get("job_type", "intern"),
                                 "selected_ids": list(st.session_state["selected_ids"]),
                                 "answers_payload": answers_payload,
                                 "gap_answers": dict(st.session_state.get("gap_answers") or {}),
@@ -1602,6 +1689,7 @@ if st.session_state["view_mode"] == "agent":
                                         "job_id": st.session_state["job_id"],
                                         "jd_text": st.session_state["jd_text"],
                                         "lang": lang,
+                                        "job_type": st.session_state.get("job_type", "intern"),
                                         "approved": approved,
                                         "selected_ids": list(st.session_state["selected_ids"]),
                                         "v1_resume_md": st.session_state["v1_resume_md"],
@@ -1807,12 +1895,14 @@ if st.session_state["view_mode"] == "agent":
                     md_path.write_text(st.session_state["edited_resume_md"], encoding="utf-8")
                     st.session_state["last_saved_md_path"] = str(md_path.resolve())
                     pdf_path = out_dir / f"{st.session_state['job_id']}_resume_{lang.lower()}.pdf"
+                    exp_sub = _compose_availability_line(user_profile, lang=lang, job_type=st.session_state.get("job_type", "intern"))
                     with st.spinner("正在渲染单栏矢量 PDF 并巡检页数..."):
                         pres = export_resume_pdf(
                             full_md=st.session_state["edited_resume_md"],
                             output_pdf_path=pdf_path,
                             candidate_name=exp_name,
                             contact_line=exp_contact,
+                            subtitle_line=exp_sub,
                             lang=lang,
                             photo_bytes=photo_bytes,
                             photo_mime=photo_mime,
@@ -1843,10 +1933,12 @@ if st.session_state["view_mode"] == "agent":
 
             with col_sheet:
                 clean_md = clean_resume_md_for_export(st.session_state["edited_resume_md"])
+                exp_sub = _compose_availability_line(user_profile, lang=lang, job_type=st.session_state.get("job_type", "intern"))
                 preview_html = render_resume_html(
                     clean_md=clean_md,
                     candidate_name=exp_name or ("姓名" if lang == "ZH" else "Your Name"),
                     contact_line=exp_contact or "Phone | Email | GitHub",
+                    subtitle_line=exp_sub,
                     lang=lang,
                     photo_bytes=photo_bytes,
                     photo_mime=photo_mime,
@@ -1896,13 +1988,23 @@ elif st.session_state["view_mode"] == "vault":
             p_portfolio = r3a.text_input("作品集链接（选填）", value=user_profile.get("portfolio", ""), placeholder="个人网站 / Behance / Notion 作品集", key="vp_portfolio")
             p_social = r3b.text_input("自媒体 / 个人主页（选填）", value=user_profile.get("social", ""), placeholder="如：B站 / 小红书 / 公众号主页链接", key="vp_social")
 
+            r4a, r4b, r4c, r4d = st.columns(4)
+            p_avail = r4a.text_input("可到岗时间（实习选填）", value=user_profile.get("available_from", ""), placeholder="如：2027年1月3日起", key="vp_avail")
+            p_dur = r4b.text_input("可实习时长（选填）", value=user_profile.get("duration", ""), placeholder="如：3–6个月", key="vp_dur")
+            p_days = r4c.text_input("每周出勤（选填）", value=user_profile.get("days_per_week", ""), placeholder="如：每周4–5天", key="vp_days")
+            p_city = r4d.text_input("意向城市（选填）", value=user_profile.get("target_city", ""), placeholder="如：深圳 / 香港", key="vp_city")
+
             preview_contact = _compose_contact_line({
                 "phone": p_phone, "email": p_email, "github": p_github,
                 "linkedin": p_linkedin, "portfolio": p_portfolio, "social": p_social,
                 "contact": user_profile.get("contact", ""),
             })
-            if preview_contact:
-                st.caption(f"简历页眉预览：`{preview_contact}`")
+            preview_avail = _compose_availability_line({
+                "available_from": p_avail, "duration": p_dur,
+                "days_per_week": p_days, "target_city": p_city,
+            }, lang="ZH", job_type="intern")
+            if preview_contact or preview_avail:
+                st.caption(f"简历页眉预览：`{preview_contact}`" + (f" ｜ 实习行：`{preview_avail}`" if preview_avail else ""))
 
         with col_photo:
             p_photo = st.file_uploader("中文证件照 (JPG/PNG)", type=["jpg", "jpeg", "png"], key="vp_photo")
@@ -1914,6 +2016,8 @@ elif st.session_state["view_mode"] == "vault":
                         name=p_name, phone=p_phone, email=p_email,
                         github=p_github, linkedin=p_linkedin,
                         portfolio=p_portfolio, social=p_social,
+                        available_from=p_avail, duration=p_dur,
+                        days_per_week=p_days, target_city=p_city,
                         clear_photo=True,
                     )
                     st.rerun()
@@ -1928,6 +2032,10 @@ elif st.session_state["view_mode"] == "vault":
                 linkedin=p_linkedin,
                 portfolio=p_portfolio,
                 social=p_social,
+                available_from=p_avail,
+                duration=p_dur,
+                days_per_week=p_days,
+                target_city=p_city,
                 photo_bytes=p_photo.getvalue() if p_photo else None,
                 photo_mime=(p_photo.type or "image/jpeg") if p_photo else "image/jpeg",
             )
@@ -1966,6 +2074,7 @@ elif st.session_state["view_mode"] == "vault":
                     last_model = "deepseek-chat"
                     with st.spinner(f"正在处理 {len(raw_sources)} 份简历并自动与现有事实库去重无损融合..."):
                         for src_name, raw_text in raw_sources:
+                            _auto_fill_profile_from_resume_text(vault_dir, raw_text)
                             res_m = parse_and_merge_resume_to_vault(raw_text, vault_dir, provider="deepseek")
                             total_merged.extend(res_m["merged"])
                             total_created.extend(res_m["created"])

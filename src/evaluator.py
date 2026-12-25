@@ -18,14 +18,30 @@ def critique_resume(
     resume_body_md: str,
     jd_text: str,
     judge_provider: str = "gemini",
+    job_type: str = "intern",
 ) -> dict:
     """
     毒舌双视角诊断（Cross-Model Judge）：
     - 视角 1：15 秒 HR 速扫（过 / 边缘 / 淘汰 + 最劝退的 2 个硬伤 + 具体改法）
-    - 视角 2：挑刺业务 Mentor（最可能把候选人问倒的 3 个深挖追问）
+    - 视角 2：业务 Mentor 最可能深挖的 3 个追问（自动区分「实习生」与「全职校招/社招」真实评判尺度）
     """
     today_str = datetime.now().strftime("%Y-%m-%d")
-    prompt = f"""请你严格切换为**严苛的大厂招聘双视角裁判**（不要客套、不要说空泛夸奖，直接一针见血指问题），对照下方【目标岗位 JD】审阅这份【候选人简历】。
+    if job_type == "intern":
+        bar_guidance = (
+            "【评判尺度：实习生岗位（Intern）】\n"
+            "- 必须按真实大厂**实习生一面/二面尺度**评审：重点看学习敏锐度、执行靠谱度、实操作品/自驱潜力、基础方法论与到岗稳定性；\n"
+            "- **严禁拿 3–5 年资深全职专家的标准“上纲上线”刁难在校生**（例如不要强求实习生掌握后台完整归因报表或全盘商业操盘，也不要无端指责跨专业高学历学生“拿实习当跳板”）；\n"
+            "- 3 个 Mentor 追问应聚焦候选人简历上实际做过的项目细节、思考过程与可迁移潜力，务实、具体、贴合真实实习面试。"
+        )
+    else:
+        bar_guidance = (
+            "【评判尺度：正式全职岗位（校招/社招 Full-time）】\n"
+            "- 按大厂正式 HC 严苛标准评审：重点看独立业务闭环、关键 KPI/ROI 归因、复杂跨团队推进能力、技术/业务深度及长期职业契合度。"
+        )
+
+    prompt = f"""请你严格切换为**真实一线大厂招聘双视角裁判**（不要客套、不要说空泛夸奖，直接一针见血指问题），对照下方【目标岗位 JD】审阅这份【候选人简历】。
+
+{bar_guidance}
 
 【重要时间基准】当前真实系统日期是 `{today_str}`。所有早于 `{today_str}` 的入学与项目日期均为真实已发生经历，切勿因模型自身知识截止日期而误判为“未来时间”！
 
@@ -71,6 +87,7 @@ def pairwise_ab_eval(
     jd_text: str,
     judge_provider: str = "gemini",
     seed: int | None = None,
+    job_type: str = "intern",
 ) -> dict:
     """
     匿名成对 A/B 盲测（去位置偏见）：
@@ -80,8 +97,9 @@ def pairwise_ab_eval(
     tailored_is_a = rng.choice([True, False])
     resume_a = tailored_resume if tailored_is_a else original_resume
     resume_b = original_resume if tailored_is_a else tailored_resume
+    stage_note = "（实习生岗位：重点看岗位相关性、实操潜力、简洁度与真实可信度）" if job_type == "intern" else "（正式全职岗位：重点看业务深度、量化结果与岗位硬匹配度）"
 
-    prompt = f"""你是目标岗位的招聘负责人。现在只有 **1 个一面名额**，请严格对照下方【目标岗位 JD】，匿名盲评【简历 A】和【简历 B】两份简历，选出你更愿意发面试邀约的那一份。
+    prompt = f"""你是目标岗位的招聘负责人{stage_note}。现在只有 **1 个一面名额**，请严格对照下方【目标岗位 JD】，匿名盲评【简历 A】和【简历 B】两份简历，选出你更愿意发面试邀约的那一份。
 
 评分维度（各 1-10 分）：
 - relevance（与 JD 核心诉求的贴合度与排序聚焦度）

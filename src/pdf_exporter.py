@@ -66,6 +66,7 @@ def render_resume_html(
     clean_md: str,
     candidate_name: str = "",
     contact_line: str = "",
+    subtitle_line: str = "",
     lang: str = "ZH",
     photo_bytes: bytes | None = None,
     photo_mime: str = "image/jpeg",
@@ -88,7 +89,9 @@ def render_resume_html(
     header_html = ""
     safe_name = html_lib.escape(candidate_name.strip())
     safe_contact = html_lib.escape(contact_line.strip())
-    if safe_name or safe_contact or use_photo:
+    safe_sub = html_lib.escape(subtitle_line.strip())
+    sub_html = f'<p class="sub-meta">{safe_sub}</p>' if safe_sub else ""
+    if safe_name or safe_contact or safe_sub or use_photo:
         if use_photo:
             b64 = base64.b64encode(photo_bytes).decode("ascii")
             header_html = f"""
@@ -96,6 +99,7 @@ def render_resume_html(
                 <div class="header-text">
                     <h1>{safe_name}</h1>
                     <p class="contact">{safe_contact}</p>
+                    {sub_html}
                 </div>
                 <img class="id-photo" src="data:{photo_mime};base64,{b64}" alt="ID Photo" />
             </header>
@@ -105,6 +109,7 @@ def render_resume_html(
             <header class="resume-header">
                 <h1>{safe_name}</h1>
                 <p class="contact">{safe_contact}</p>
+                {sub_html}
             </header>
             """
 
@@ -165,6 +170,12 @@ def render_resume_html(
     line-height: 1.45;
     word-break: break-word;
   }}
+  .resume-header .sub-meta {{
+    font-size: 8.5pt;
+    color: #4b5563;
+    margin: 2pt 0 0 0;
+    line-height: 1.42;
+  }}
   h2 {{
     font-size: 11pt;
     font-weight: 700;
@@ -183,6 +194,8 @@ def render_resume_html(
   }}
   p {{
     margin: 2.5pt 0 4pt 0;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   ul {{
     margin: 2pt 0 5pt 0;
@@ -191,6 +204,8 @@ def render_resume_html(
   li {{
     margin-bottom: 2.5pt;
     text-align: justify;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   hr {{
     display: none;
@@ -215,6 +230,7 @@ def export_resume_pdf(
     output_pdf_path: Path,
     candidate_name: str = "",
     contact_line: str = "",
+    subtitle_line: str = "",
     lang: str = "ZH",
     photo_bytes: bytes | None = None,
     photo_mime: str = "image/jpeg",
@@ -226,6 +242,7 @@ def export_resume_pdf(
         clean_md,
         candidate_name=candidate_name,
         contact_line=contact_line,
+        subtitle_line=subtitle_line,
         lang=lang,
         photo_bytes=photo_bytes,
         photo_mime=photo_mime,
