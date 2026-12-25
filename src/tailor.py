@@ -24,11 +24,64 @@ HARD_SKILL_LEXICON = [
     "Chrome Extension", "GitHub", "Excel",
 ]
 
-# 提取商业/量化指标数字（排除常见年份 2019-2030 与日期格式）
+# 提取商业/量化指标数字（排除常见年份 2018-2030 与日期格式）
 METRIC_NUM_PATTERN = re.compile(
-    r"(?<!\d)(?:HK\$\s*\d+(?:\.\d+)?|\$\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:%|％|倍|万|萬|千|亿|k\+|M\+|名|人|份|家|个|區|区|天|小时|ms|s|star|stars))",
+    r"(?<!\d)(?:HK\$\s*\d+(?:\.\d+)?|\$\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:%|％|倍|万|萬|千|亿|k\+|M\+|名|人|份|家|个月|个|區|区|周|天|小时|ms|s|star|stars))",
     re.IGNORECASE,
 )
+
+# 高风险未授权承诺/到岗/现居地捏造模式（防止模型为了迎合 HR 评审擅自编造到岗时间、出勤天数或居住地）
+UNAUTHORIZED_CLAIM_PATTERNS = [
+    re.compile(r"可提前.{0,8}入职"),
+    re.compile(r"提前.{0,4}转正|接受.{0,6}实习转正"),
+    re.compile(r"已协调.{0,6}课程"),
+    re.compile(r"现居[\u4e00-\u9fa5A-Za-z]{2,8}"),
+    re.compile(r"(?:随时|立即|即刻)到岗"),
+    re.compile(r"每周.{0,6}[1-7一二三四五六七]\s*天"),
+    re.compile(r"(?:可持续|连续实习)\s*\d+\s*个月"),
+]
+
+# 指标单位语义组：防止原库里的 "3%" 误放行简历里编造的 "3天" 或 "3个月"
+UNIT_GROUPS = [
+    {"%", "％"},
+    {"天"},
+    {"个月"},
+    {"周"},
+    {"小时"},
+    {"万", "萬"},
+    {"千"},
+    {"亿"},
+    {"倍"},
+    {"名", "人"},
+    {"份"},
+    {"家"},
+    {"个", "处", "单", "条"},
+    {"$", "hk$"},
+]
+
+
+def _unit_compatible_in_source(num_core: str, unit_raw: str, source_corpus: str) -> bool:
+    """要求数字与语义兼容单位在原始事实库中同时贴近出现，杜绝 3% 误放行 3天 / 6个佛龛误放行 6个月。"""
+    u = unit_raw.strip().lower()
+    if not u:
+        return num_core in source_corpus
+    allowed_units = {u}
+    for grp in UNIT_GROUPS:
+        if u in grp:
+            allowed_units = grp
+            break
+    for m in re.finditer(rf"(?<!\d){re.escape(num_core)}(?!\d)", source_corpus):
+        line_start = source_corpus.rfind("\n", 0, m.start()) + 1
+        line_end = source_corpus.find("\n", m.end())
+        if line_end == -1:
+            line_end = len(source_corpus)
+        # 仅在同行且紧邻数字的 5 字符内匹配单位，绝不跨行误认
+        left_seg = source_corpus[max(line_start, m.start() - 4): m.start()].lower()
+        right_seg = source_corpus[m.end(): min(line_end, m.end() + 5)].lower()
+        window = left_seg + right_seg
+        if any(au in window for au in allowed_units):
+            return True
+    return False
 
 
 def _format_cards_as_truth_ledger(cards: list[dict]) -> str:
@@ -91,24 +144,26 @@ def verify_anti_hallucination(
         skill_corpus_parts.append(c["body"])
     source_lower = "\n".join(skill_corpus_parts).lower()
 
-    # 1. 检测脑补数字（提取数字核心值，如 "25%" -> "25" 是否在原事实库出现）
+    # 1. 检测脑补数字（数字 + 语义单位联合比对，杜绝原库 3% 误放行编造的 3天 / 6个佛龛误放行 6个月）
     hallucinated_numbers = []
     # 剔除 Markdown 溯源注释/链接干扰
     clean_body = re.sub(r"\[溯源:[^\]]+\]", "", resume_body)
     clean_body = re.sub(r"https?://\S+", "", clean_body)
     for m in METRIC_NUM_PATTERN.finditer(clean_body):
         token = m.group().strip()
-        num_core = re.search(r"\d+(?:\.\d+)?", token).group()
-        # 跳过纯年份数字（2020-2030）以及 "0到1" / "0-1" 常见产品惯用表达
+        num_m = re.search(r"\d+(?:\.\d+)?", token)
+        num_core = num_m.group()
+        unit_part = token.replace(num_core, "").strip()
+        # 跳过纯年份数字（2018-2030）以及 "0到1" / "0-1" 常见产品惯用表达
         if num_core.isdigit() and 2018 <= int(num_core) <= 2030:
             continue
         if token in {"1个", "1名"} and "0" in clean_body[max(0, m.start() - 5):m.end() + 5]:
             continue
-        if num_core not in source_corpus:
+        if not _unit_compatible_in_source(num_core, unit_part, source_corpus):
             if token not in hallucinated_numbers:
                 hallucinated_numbers.append(token)
 
-    # 2. 检测虚构硬技能（词典中出现在正文但未出现在原始事实库的技能词）
+    # 2. 检测虚构硬技能（词典中出现在正文但未出现在全量事实库的技能词）
     hallucinated_skills = []
     body_lower = clean_body.lower()
     for skill in HARD_SKILL_LEXICON:
@@ -125,12 +180,21 @@ def verify_anti_hallucination(
         if in_body and not in_source:
             hallucinated_skills.append(skill)
 
-    total_violations = len(hallucinated_numbers) + len(hallucinated_skills)
+    # 3. 检测未授权到岗/现居地/提前入职承诺（严防 V2 为了迎合 HR 批评擅自编造“现居深圳/随时到岗/每周3天/可提前入职”）
+    hallucinated_claims = []
+    for pat in UNAUTHORIZED_CLAIM_PATTERNS:
+        for cm in pat.finditer(clean_body):
+            phrase = cm.group(0).strip()
+            if phrase not in source_corpus and phrase not in hallucinated_claims:
+                hallucinated_claims.append(phrase)
+
+    total_violations = len(hallucinated_numbers) + len(hallucinated_skills) + len(hallucinated_claims)
     return {
         "zero_hallucination_pass": total_violations == 0,
         "hallucination_count": total_violations,
         "hallucinated_numbers": hallucinated_numbers,
         "hallucinated_skills": hallucinated_skills,
+        "hallucinated_claims": hallucinated_claims,
     }
 
 

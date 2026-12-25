@@ -812,12 +812,23 @@ def _worker_stage2(
 
     job["logs"].append("03 · 正在切换异构裁判模型执行 15 秒 HR 速扫与 Mentor 3 追问预测...")
     clean_body = clean_resume_md_for_export(tres["full_md"])
-    cres = critique_resume(clean_body, jd_text, judge_provider=auto_judge_provider, job_type=job_type)
+    # 将顶部页眉的真实联系方式与实习到岗信息一并传给裁判，防止裁判因“没看到页眉”而误报缺到岗时间并逼出 V2 幻觉！
+    vp_cur = _load_vault_profile(vault_dir)
+    hdr_meta = " | ".join(
+        x for x in (
+            vp_cur.get("name", ""),
+            vp_cur.get("contact", ""),
+            _compose_availability_line(vp_cur, lang=lang, job_type=job_type),
+        )
+        if x
+    )
+    judge_resume_view = f"[简历顶部页眉已展示：{hdr_meta}]\n\n{clean_body}" if hdr_meta else clean_body
+    cres = critique_resume(judge_resume_view, jd_text, judge_provider=auto_judge_provider, job_type=job_type)
     ab = None
     if (original_resume_text or "").strip():
         ab = pairwise_ab_eval(
             original_resume_text,
-            clean_body,
+            judge_resume_view,
             jd_text,
             judge_provider=auto_judge_provider,
             job_type=job_type,
@@ -891,8 +902,18 @@ def _worker_refine(
     v2_full = f"{ref['refined_body_md'].strip()}\n\n{notes_tail}" if notes_tail else ref["refined_body_md"].strip()
 
     job["logs"].append("02 · 正在调用异构裁判模型执行 V1 vs V2 防退化盲测验收...")
-    v1_clean = clean_resume_md_for_export(v1_resume_md)
-    v2_clean = clean_resume_md_for_export(v2_full)
+    vp_cur = _load_vault_profile(vault_dir)
+    hdr_meta = " | ".join(
+        x for x in (
+            vp_cur.get("name", ""),
+            vp_cur.get("contact", ""),
+            _compose_availability_line(vp_cur, lang=lang, job_type=job_type),
+        )
+        if x
+    )
+    hdr_prefix = f"[简历顶部页眉已展示：{hdr_meta}]\n\n" if hdr_meta else ""
+    v1_clean = hdr_prefix + clean_resume_md_for_export(v1_resume_md)
+    v2_clean = hdr_prefix + clean_resume_md_for_export(v2_full)
     reg_ab = pairwise_ab_eval(
         original_resume=v1_clean,
         tailored_resume=v2_clean,
@@ -922,7 +943,9 @@ def _worker_refine(
         saved_md_path = str(md_path.resolve())
     else:
         reason = (
-            "V2 触发确定性反幻觉拦截（出现事实库外数字或技能）"
+            f"V2 触发确定性反幻觉拦截（数字: {ref['anti_hallucination_audit'].get('hallucinated_numbers', [])} · "
+            f"技能: {ref['anti_hallucination_audit'].get('hallucinated_skills', [])} · "
+            f"未授权承诺: {ref['anti_hallucination_audit'].get('hallucinated_claims', [])}）"
             if not v2_hall_ok
             else "跨模型防退化盲测判定 V1 初稿整体优于 V2"
         )
@@ -1719,7 +1742,10 @@ if st.session_state["view_mode"] == "agent":
                 )
             else:
                 st.markdown(
-                    f'<div class="status-bar status-warn"><strong>反幻觉拦截提醒（{audit["hallucination_count"]} 处）</strong> · 疑似脑补数字: {audit["hallucinated_numbers"]} · 疑似虚构技能: {audit["hallucinated_skills"]}</div>',
+                    f'<div class="status-bar status-warn"><strong>反幻觉拦截提醒（{audit["hallucination_count"]} 处）</strong> · '
+                    f'脑补数字: {audit.get("hallucinated_numbers", [])} · '
+                    f'虚构技能: {audit.get("hallucinated_skills", [])} · '
+                    f'未授权到岗/现居承诺: {audit.get("hallucinated_claims", [])}</div>',
                     unsafe_allow_html=True,
                 )
 
