@@ -62,6 +62,29 @@ def clean_resume_md_for_export(full_md: str) -> str:
     return "\n".join(fixed_lines).strip()
 
 
+_ENTRY_DATE_RE = re.compile(
+    r"<(p|h3)>(<strong>.+?)(?:\s*[|｜]\s*)((?:[^<]*?(?:20\d{2}|至今|Present)[^<]*?))</\1>",
+    re.S,
+)
+
+
+def _align_entry_dates_html(body_html: str) -> str:
+    """将 `**标题** | 2026.09–至今` 自动排版为左标题、右对齐日期的专业简历标题行。"""
+    def _repl(m):
+        left = m.group(2).strip()
+        right = m.group(3).strip()
+        # 避免把含多句正文的长段落误当成标题行
+        if len(re.sub(r"<[^>]+>", "", right)) > 36 or "。" in right:
+            return m.group(0)
+        return (
+            f'<div class="entry-head">'
+            f'<span class="entry-title">{left}</span>'
+            f'<span class="entry-date">{right}</span>'
+            f'</div>'
+        )
+    return _ENTRY_DATE_RE.sub(_repl, body_html)
+
+
 def render_resume_html(
     clean_md: str,
     candidate_name: str = "",
@@ -77,7 +100,7 @@ def render_resume_html(
       - 中文版（ZH）：支持右上角证件照（不额外占用垂直高度）；
       - 英文版（EN）：强制隐藏照片，遵循海外/外企反歧视与 ATS 规范。
     """
-    body_html = md_lib.markdown(clean_md, extensions=["extra", "sane_lists"])
+    body_html = _align_entry_dates_html(md_lib.markdown(clean_md, extensions=["extra", "sane_lists"]))
     is_zh = lang.upper() == "ZH"
     font_family = (
         "'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', sans-serif"
@@ -120,29 +143,28 @@ def render_resume_html(
 <style>
   @page {{
     size: A4;
-    margin: 11mm 13mm;
+    margin: 9.5mm 13mm;
   }}
   * {{
     box-sizing: border-box;
   }}
   body {{
     font-family: {font_family};
-    font-size: 9.6pt;
-    line-height: 1.48;
-    color: #1f2328;
+    font-size: 9pt;
+    line-height: 1.44;
+    color: #1a1d21;
     margin: 0;
     padding: 0;
   }}
   .resume-header {{
-    text-align: center;
-    border-bottom: 1.6pt solid #1f2328;
-    padding-bottom: 6pt;
-    margin-bottom: 9pt;
+    text-align: left;
+    padding-bottom: 2pt;
+    margin-bottom: 6pt;
   }}
   .resume-header.with-photo {{
     display: flex;
     justify-content: space-between;
-    align-items: center;
+    align-items: flex-start;
     text-align: left;
   }}
   .resume-header .header-text {{
@@ -150,31 +172,53 @@ def render_resume_html(
     padding-right: 12pt;
   }}
   .resume-header .id-photo {{
-    width: 24mm;
-    height: 32mm;
+    width: 21mm;
+    height: 27.5mm;
     object-fit: cover;
-    border-radius: 3pt;
-    border: 0.6pt solid #cbd5e1;
+    object-position: center top;
+    border-radius: 2pt;
     flex-shrink: 0;
   }}
   .resume-header h1 {{
-    font-size: 17pt;
+    font-size: 19pt;
     font-weight: 700;
-    margin: 0 0 3pt 0;
-    letter-spacing: 0.5pt;
+    margin: 0 0 3.5pt 0;
+    letter-spacing: 0.4pt;
+    color: #111418;
   }}
   .resume-header .contact {{
-    font-size: 8.6pt;
-    color: #4b5563;
+    font-size: 8.7pt;
+    color: #374151;
     margin: 0;
-    line-height: 1.45;
+    line-height: 1.48;
     word-break: break-word;
   }}
   .resume-header .sub-meta {{
+    font-size: 8.6pt;
+    color: #4b5563;
+    margin: 1.5pt 0 0 0;
+    line-height: 1.45;
+  }}
+  .entry-head {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10pt;
+    margin: 5.5pt 0 2pt 0;
+    page-break-after: avoid;
+  }}
+  .entry-title {{
+    color: #111418;
+  }}
+  .entry-date {{
     font-size: 8.5pt;
     color: #4b5563;
-    margin: 2pt 0 0 0;
-    line-height: 1.42;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }}
+  a {{
+    color: #2563eb;
+    text-decoration: underline;
   }}
   h2 {{
     font-size: 11pt;
