@@ -158,13 +158,13 @@ def render_resume_html(
   }}
   .resume-header {{
     text-align: left;
-    padding-bottom: 2pt;
-    margin-bottom: 6pt;
+    padding-bottom: 0;
+    margin-bottom: 2pt;
   }}
   .resume-header.with-photo {{
     display: flex;
     justify-content: space-between;
-    align-items: flex-start;
+    align-items: center;
     text-align: left;
   }}
   .resume-header .header-text {{
@@ -172,8 +172,8 @@ def render_resume_html(
     padding-right: 12pt;
   }}
   .resume-header .id-photo {{
-    width: 21mm;
-    height: 27.5mm;
+    width: 17.5mm;
+    height: 22.5mm;
     object-fit: cover;
     object-position: center top;
     border-radius: 2pt;
@@ -204,7 +204,7 @@ def render_resume_html(
     justify-content: space-between;
     align-items: baseline;
     gap: 10pt;
-    margin: 5.5pt 0 2pt 0;
+    margin: 5pt 0 1.8pt 0;
     page-break-after: avoid;
   }}
   .entry-title {{
@@ -221,13 +221,16 @@ def render_resume_html(
     text-decoration: underline;
   }}
   h2 {{
-    font-size: 11pt;
+    font-size: 10.4pt;
     font-weight: 700;
     color: #0f172a;
-    border-bottom: 1pt solid #cbd5e1;
-    padding-bottom: 2pt;
-    margin: 10pt 0 5pt 0;
+    border-bottom: 0.9pt solid #cbd5e1;
+    padding-bottom: 1.8pt;
+    margin: 7.5pt 0 4pt 0;
     page-break-after: avoid;
+  }}
+  .resume-header + h2 {{
+    margin-top: 3.5pt;
   }}
   h3 {{
     font-size: 10pt;
