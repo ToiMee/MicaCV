@@ -805,6 +805,7 @@ def _worker_stage2(
         language=lang,
         provider=auto_gen_provider,
         job_type=job_type,
+        all_vault_cards=fresh_cards,
     )
     md_path = out_dir / f"{job_id}_resume_{lang.lower()}.md"
     md_path.write_text(tres["full_md"], encoding="utf-8")
@@ -885,6 +886,7 @@ def _worker_refine(
         jd_text=jd_text,
         language=lang,
         provider=auto_gen_p,
+        all_vault_cards=fresh_cards,
     )
     v2_full = f"{ref['refined_body_md'].strip()}\n\n{notes_tail}" if notes_tail else ref["refined_body_md"].strip()
 

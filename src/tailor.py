@@ -58,16 +58,20 @@ def _split_resume_and_advisor_notes(full_md: str) -> tuple[str, str]:
     return full_md.strip(), ""
 
 
-def verify_anti_hallucination(tailored_full_md: str, source_cards: list[dict]) -> dict:
+def verify_anti_hallucination(
+    tailored_full_md: str,
+    source_cards: list[dict],
+    all_vault_cards: list[dict] | None = None,
+) -> dict:
     """
     确定性反幻觉 Diff 校验器（0 大模型调用）：
-    仅扫描「纯净定制简历正文」，与入选原始卡片的唯一事实库逐项比对：
-      1. 脑补数字检测：简历正文出现了任何原始卡片里不存在的量化数字/百分比；
-      2. 虚构硬技能检测：简历正文偷偷塞进了原始卡片里根本没出现过的高风险技术词。
+    仅扫描「纯净定制简历正文」，与唯一事实库逐项比对：
+      1. 脑补数字检测：严格比对本次入选卡片（绝不允许跨卡片乱挪数字或编造数字）；
+      2. 虚构硬技能检测：比对全量事实库卡片（若候选人在事实库其他卡片中真实掌握 Python/SQL 等技能，不误报为虚构）。
     """
     resume_body, _ = _split_resume_and_advisor_notes(tailored_full_md)
 
-    # 构建原始事实库全量文本池（用于比对）
+    # 1) 数字/指标严格锚定本次入选卡片
     source_corpus_parts = []
     for c in source_cards:
         m = c["meta"]
@@ -76,7 +80,16 @@ def verify_anti_hallucination(tailored_full_md: str, source_cards: list[dict]) -
         source_corpus_parts.append(" ".join(str(x) for x in m.get("verified_metrics", [])))
         source_corpus_parts.append(c["body"])
     source_corpus = "\n".join(source_corpus_parts)
-    source_lower = source_corpus.lower()
+
+    # 2) 硬技能白名单覆盖全量事实库（避免因某张含 Python 的项目未入选而误杀技能栏）
+    skill_cards = all_vault_cards if all_vault_cards else source_cards
+    skill_corpus_parts = []
+    for c in skill_cards:
+        m = c["meta"]
+        skill_corpus_parts.append(str(m.get("title", "")))
+        skill_corpus_parts.append(" ".join(str(x) for x in m.get("verified_skills", [])))
+        skill_corpus_parts.append(c["body"])
+    source_lower = "\n".join(skill_corpus_parts).lower()
 
     # 1. 检测脑补数字（提取数字核心值，如 "25%" -> "25" 是否在原事实库出现）
     hallucinated_numbers = []
@@ -131,6 +144,7 @@ def tailor_resume_md(
     language: str = "ZH",
     provider: str = "deepseek",
     job_type: str = "intern",
+    all_vault_cards: list[dict] | None = None,
 ) -> dict:
     """
     执行 Step 4：基于双轴标杆范式 + 团队情报 + 唯一事实库，生成 Markdown 定制简历与顾问批注，
@@ -173,7 +187,7 @@ def tailor_resume_md(
      - **中文严格控制在 75–105 字以内（A4 纸面严格 2 行内）**，英文 **40–55 词以内（2 行内）**；
      - 用 2–3 句极简干练的话自然融合三要素（① 与目标岗最贴合的核心能力；② 对目标行业的真实体验/习惯，事实库没写绝不编造；③ 用 AI 开发/验证产品的具体事实，严禁只写“熟练使用 AI”）。
      - 风格示例（仅学精炼节奏，内容必须100%忠于事实库）：`港大硕士在读，具备跨境电商、内容运营与数据分析经验；长期关注港台游戏社区与用户评论，善于从反馈中优化内容；独立用 AI 开发并评测开源求职 Agent 与对话插件，具备完整产品迭代能力。`
-  2. **`## 教育背景`（英文版 `## Education`）**：在校生/应届生固定紧跟个人简介排第 2；日期直接写 `2026.09–2027.12`（**严禁写「预计」「预计毕业」**），不写「中外合作」，严格忠实事实库中的学校与学位归属；每段学历正文压缩为 **1 行**（总 GPA/均分 + 3–5 门相关课程名，**严禁单科分数**）。
+  2. **`## 教育背景`（英文版 `## Education`）**：在校生/应届生固定紧跟个人简介排第 2；日期直接写 `2026.09–2027.12`（**严禁写「预计」「预计毕业」**），不写「中外合作」；**必须保留各校具体专业与学位名称**（如事实库中的理学学士 / 管理学学士），每段学历正文紧凑控制在 1 行（含专业学位 + 总 GPA/均分 + 3–4 门相关课程名，**严禁单科分数**）。
   3. **实习经历与项目经历（分开呈现、全量保留）**：当同时入选了正式实习（`internship`）与项目实践（`project`）时，**必须分成 `## 项目与实践经历` 和 `## 实习经历` 两个清晰模块**（英文 `## Projects & Practice` 与 `## Internship Experience`），谁与目标 JD 更强相关就把哪个模块放前面，确保正式实习不被项目淹没、也不会被遗漏！每段标题行（`**名称｜角色** | 时间`）与下方 `- ` 要点之间务必空一行。
   4. **`## 技能`（英文版 `## Skills`；若事实库确有已核实作品集链接/代表作，可用 `## 技能与作品` 在底部紧凑占 1–2 行收尾）**：
      - 只列行业通用的真实工具、技术栈与专业方法论（且必须源自事实库）；
@@ -203,7 +217,7 @@ def tailor_resume_md(
         temperature=0.2,
     )
     stats = {k: v for k, v in res.items() if k != "text"}
-    guardrail = verify_anti_hallucination(res["text"], all_source_cards)
+    guardrail = verify_anti_hallucination(res["text"], all_source_cards, all_vault_cards=all_vault_cards)
 
     return {
         "language": language.upper(),
@@ -224,6 +238,7 @@ def refine_resume_with_critique(
     jd_text: str,
     language: str = "ZH",
     provider: str = "deepseek",
+    all_vault_cards: list[dict] | None = None,
 ) -> dict:
     """
     有界 1 轮精修（Bounded Self-Refinement, max_rounds=1）：
@@ -268,7 +283,7 @@ def refine_resume_with_critique(
         temperature=0.2,
     )
     refined_body = _split_resume_and_advisor_notes(res["text"])[0]
-    guardrail = verify_anti_hallucination(refined_body, source_cards)
+    guardrail = verify_anti_hallucination(refined_body, source_cards, all_vault_cards=all_vault_cards)
     stats = {k: v for k, v in res.items() if k != "text"}
     return {
         "refined_body_md": refined_body,
