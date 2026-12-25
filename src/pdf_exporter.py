@@ -49,21 +49,25 @@ def clean_resume_md_for_export(full_md: str) -> str:
     text = re.sub(r"^\s*#\s*(?:定制简历正文|Tailored Resume)\s*\n+", "", text, flags=re.IGNORECASE)
     # 移除末尾多余分割线
     text = re.sub(r"\n+---\s*$", "", text.strip())
-    # 确保非列表行紧跟 `- ` / `* ` 列表项时自动补一个空行，防止 Python-Markdown 把项目符号压扁成一段文字
+    # 1) 若标题行（含 `**...**` 和日期）紧跟 `主修方向` / `相关课程` 等说明行且缺空行，自动拆成独立段落以保证日期右对齐
+    # 2) 确保非列表行紧跟 `- ` / `* ` 列表项时自动补一个空行，防止 Python-Markdown 把项目符号压扁成一段文字
     fixed_lines = []
     for ln in text.splitlines():
         is_bullet = bool(re.match(r"^\s*[-*+]\s+", ln))
-        if is_bullet and fixed_lines:
+        if fixed_lines:
             prev = fixed_lines[-1]
             prev_is_bullet = bool(re.match(r"^\s*[-*+]\s+", prev))
-            if prev.strip() and not prev_is_bullet and not prev.lstrip().startswith("#"):
+            prev_is_title = prev.lstrip().startswith("**") and bool(re.search(r"(?:20\d{2}|至今|Present)", prev))
+            if is_bullet and prev.strip() and not prev_is_bullet and not prev.lstrip().startswith("#"):
+                fixed_lines.append("")
+            elif prev_is_title and ln.strip() and not ln.lstrip().startswith("#") and not is_bullet:
                 fixed_lines.append("")
         fixed_lines.append(ln)
     return "\n".join(fixed_lines).strip()
 
 
 _ENTRY_DATE_RE = re.compile(
-    r"<(p|h3)>(<strong>.+?)(?:\s*[|｜]\s*)((?:[^<]*?(?:20\d{2}|至今|Present)[^<]*?))</\1>",
+    r"<(p|h3)>(<strong>.+?)(?:\s*[|｜]\s*|\s+)(?=(?:20\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+20\d{2}))([^<]+?)</\1>",
     re.S,
 )
 

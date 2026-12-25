@@ -1465,47 +1465,69 @@ if st.session_state["view_mode"] == "agent":
                     f'</div>',
                     unsafe_allow_html=True,
                 )
-                st.caption("已按相关性默认勾选前 6 条经历（可自由增删），确认后将自动生成定制简历、完成独立评审并渲染 A4 预览。")
+                st.caption("已将「正式实习」与「项目实践」分开分层（默认保留最相关实习 + 项目共 6 条，可自由增删），确认后将自动生成一页纸定制简历与独立评审。")
 
                 col_sel, col_gap = st.columns([1.28, 1], gap="large")
                 with col_sel:
-                    st.markdown("**1. 经历分层建议**（默认勾选前 6 条，最终决定权归你）")
+                    st.markdown("**1. 经历分层建议**（实习与项目分开展示，最终决定权归你）")
                     sel = st.session_state["selection_result"]
                     new_selected = []
-                    for item in sel["candidates"]:
-                        c_chk, c_body, c_btn = st.columns([0.32, 3.85, 0.78])
-                        checked = c_chk.checkbox(
-                            "选",
-                            value=(item["id"] in st.session_state["selected_ids"]),
-                            key=f"sel_{item['id']}",
-                            label_visibility="collapsed",
-                        )
-                        if checked:
-                            new_selected.append(item["id"])
 
-                        tier_pill = (
-                            '<span class="pill pill-strong">强推荐</span>'
-                            if item["tier"] == "strong"
-                            else '<span class="pill pill-mid">备选</span>'
-                        )
-                        core_pill = '<span class="pill pill-core">核心</span>' if item["is_core"] else ""
-                        c_body.markdown(
-                            f"{tier_pill}{core_pill} **{item['title']}** "
-                            f"<span style='color:#71717A;font-size:12px;'>({int(item['relevance_score'])}/10 · {item['category']})</span><br/>"
-                            f"<span style='color:#52525B;font-size:12.5px;'>{item['reason']}</span>",
+                    def _render_candidate_list(group_items: list[dict], group_title: str, group_hint: str):
+                        if not group_items:
+                            return
+                        st.markdown(
+                            f"<div style='font-size:13px;font-weight:650;color:#18181B;margin:8px 0 2px 0;'>{group_title}</div>"
+                            f"<div style='font-size:12px;color:#71717A;margin-bottom:6px;'>{group_hint}</div>",
                             unsafe_allow_html=True,
                         )
-                        if c_btn.button("跳过", key=f"skip_{item['id']}", help="记住此类岗位以后自动跳过此经历", width="stretch"):
-                            tag = prof.get("role_title") or "目标岗位"
-                            nf = list(item["meta"].get("not_for") or [])
-                            if tag not in nf:
-                                nf.append(tag)
-                                update_card_frontmatter(item["file_path"], {"not_for": nf})
-                            st.toast(f"已记住：{item['title']} 以后跳过「{tag}」")
-                        st.markdown("<hr style='margin:7px 0;border:none;border-top:1px solid #F1F1EE;'/>", unsafe_allow_html=True)
+                        for item in group_items:
+                            c_chk, c_body, c_btn = st.columns([0.32, 3.85, 0.78])
+                            checked = c_chk.checkbox(
+                                "选",
+                                value=(item["id"] in st.session_state["selected_ids"]),
+                                key=f"sel_{item['id']}",
+                                label_visibility="collapsed",
+                            )
+                            if checked:
+                                new_selected.append(item["id"])
+
+                            tier_pill = (
+                                '<span class="pill pill-strong">强推荐</span>'
+                                if item["tier"] == "strong"
+                                else '<span class="pill pill-mid">备选</span>'
+                            )
+                            core_pill = '<span class="pill pill-core">核心</span>' if item["is_core"] else ""
+                            c_body.markdown(
+                                f"{tier_pill}{core_pill} **{item['title']}** "
+                                f"<span style='color:#71717A;font-size:12px;'>({int(item['relevance_score'])}/10)</span><br/>"
+                                f"<span style='color:#52525B;font-size:12.5px;'>{item['reason']}</span>",
+                                unsafe_allow_html=True,
+                            )
+                            if c_btn.button("跳过", key=f"skip_{item['id']}", help="记住此类岗位以后自动跳过此经历", width="stretch"):
+                                tag = prof.get("role_title") or "目标岗位"
+                                nf = list(item["meta"].get("not_for") or [])
+                                if tag not in nf:
+                                    nf.append(tag)
+                                    update_card_frontmatter(item["file_path"], {"not_for": nf})
+                                st.toast(f"已记住：{item['title']} 以后跳过「{tag}」")
+                            st.markdown("<hr style='margin:7px 0;border:none;border-top:1px solid #F1F1EE;'/>", unsafe_allow_html=True)
+
+                    intern_items = [x for x in sel["candidates"] if x.get("category") == "internship"]
+                    proj_items = [x for x in sel["candidates"] if x.get("category") != "internship"]
+                    _render_candidate_list(
+                        intern_items,
+                        f"实习经历（共 {len(intern_items)} 段）",
+                        "即使与目标岗不完全垂直，也会自动提炼可迁移的职场执行与协同能力（默认至少保底勾选 2 段）。",
+                    )
+                    _render_candidate_list(
+                        proj_items,
+                        f"项目与实践经历（共 {len(proj_items)} 段）",
+                        "按与目标 JD 的相关性排序，自动补足至共 6 段以充实一页纸版面。",
+                    )
 
                     st.session_state["selected_ids"] = new_selected
-                    if len(new_selected) > 6:
+                    if len(new_selected) > 7:
                         st.caption(f"温和提示：当前勾选 {len(new_selected)} 段经历，导出时请注意一页纸篇幅。")
 
                 with col_gap:

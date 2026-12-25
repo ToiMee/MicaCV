@@ -85,7 +85,10 @@ def score_and_tier_experiences(
     并叠加本地 is_core 优先级标记与 not_for 历史偏好。
     """
     education_cards = [c for c in cards if c["meta"].get("category") == "education"]
-    candidate_cards = [c for c in cards if c["meta"].get("category") != "education"]
+    candidate_cards = [
+        c for c in cards
+        if c["meta"].get("category") not in {"education", "domain_profile"}
+    ]
 
     compact_cards = []
     for c in candidate_cards:
@@ -104,9 +107,10 @@ def score_and_tier_experiences(
     prompt = f"""你是经验丰富的招聘顾问与求职策略师。请对照下方【目标岗位 JD】和【团队情报】，对候选人经历库中的每一条经历进行评估、分层与排序建议。
 
 【极其重要的防误选原则】
-1. **识破表面关键词伪相关**：如果某条经历只是标题或文本里沾了“AI”“数据”“问卷”等字眼，但实质上是校园会务打杂、基础海报制作或与目标岗核心工作脱节，必须判为 `skip` 或 `borderline`，绝不要因为字面重合判为 `strong`！
-2. **尊重 `is_core: true` 标记**：用户标为 `is_core: true` 的核心经历，在相关性合理的前提下应优先给高权重并解释如何排在前面。
-3. **只做透明建议，不替用户瞎编**：每条必须给出简洁的 1 句话中文理由（为什么推荐排前面 / 为什么只放备选 / 为什么建议跳过）。
+1. **识破表面关键词伪相关**：如果某条项目/活动只是标题或文本里沾了“AI”“数据”“问卷”等字眼，但实质上是校园会务打杂或与目标岗核心工作脱节，必须判为 `skip` 或 `borderline`，绝不要因为字面重合判为 `strong`！
+2. **正式实习单独看重职场迁移能力**：对于 `category == "internship"` 的正式实习经历，即使行业不完全垂直，也应客观评估其可迁移能力（如执行靠谱度、跨团队沟通、活动落地、结构化数据/文档整理），并在 `suggested_order_reason` 中点明可向目标岗迁移的能力点。
+3. **尊重 `is_core: true` 标记**：用户标为 `is_core: true` 的核心经历，在相关性合理的前提下应优先给高权重并解释如何排在前面。
+4. **只做透明建议，不替用户瞎编**：每条必须给出简洁的 1 句话中文理由（为什么推荐排前面 / 可迁移什么能力 / 为什么只放备选）。
 
 请只输出合法 JSON 数组，每个元素对应一条候选经历：
 [
@@ -183,16 +187,38 @@ def score_and_tier_experiences(
     tier_rank = {"strong": 0, "borderline": 1, "skip": 2}
     ranked.sort(key=lambda x: (tier_rank.get(x["tier"], 1), -x["effective_score"]))
 
-    # 默认勾选排名前 6 条非 not_for 经历（保证一页纸内容充实，同时保留 3 级标签供用户随时反选）
-    default_pick_count = 6
-    picked_so_far = 0
+    # 实习与项目分桶默认勾选（总计最多 6 条）：
+    # 只要事实库存在非 not_for 正式实习，默认至少保留最相关的 2 段实习（不垂直也提炼可迁移能力），
+    # 其余名额由高相关项目补足至 6 条，保证简历既有正式职场背书又能充实填满一页 A4 纸！
     for item in ranked:
-        hit_pref = "[命中已记住偏好" in item["reason"]
-        if not hit_pref and picked_so_far < default_pick_count:
-            item["selected"] = True
-            picked_so_far += 1
-        else:
-            item["selected"] = False
+        item["selected"] = False
+
+    eligible_interns = [
+        x for x in ranked
+        if x["category"] == "internship" and "[命中已记住偏好" not in x["reason"]
+    ]
+    eligible_others = [
+        x for x in ranked
+        if x["category"] != "internship" and "[命中已记住偏好" not in x["reason"]
+    ]
+
+    picked_ids: set[str] = set()
+    # 1) 先保底勾选最相关的 2 段正式实习
+    for it in eligible_interns[:2]:
+        it["selected"] = True
+        picked_ids.add(it["id"])
+    # 2) 再按相关性勾选项目/实践经历，凑足至 6 条
+    for it in eligible_others:
+        if len(picked_ids) >= 6:
+            break
+        it["selected"] = True
+        picked_ids.add(it["id"])
+    # 3) 若项目不足导致总数仍小于 6，再用剩余实习补足
+    for it in eligible_interns[2:]:
+        if len(picked_ids) >= 6:
+            break
+        it["selected"] = True
+        picked_ids.add(it["id"])
 
     stats = {k: v for k, v in res.items() if k != "text"}
     return {
