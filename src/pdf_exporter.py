@@ -49,10 +49,12 @@ def clean_resume_md_for_export(full_md: str) -> str:
     text = re.sub(r"^\s*#\s*(?:定制简历正文|Tailored Resume)\s*\n+", "", text, flags=re.IGNORECASE)
     # 移除末尾多余分割线
     text = re.sub(r"\n+---\s*$", "", text.strip())
-    # 1) 若标题行（含 `**...**` 和日期）紧跟 `主修方向` / `相关课程` 等说明行且缺空行，自动拆成独立段落以保证日期右对齐
-    # 2) 确保非列表行紧跟 `- ` / `* ` 列表项时自动补一个空行，防止 Python-Markdown 把项目符号压扁成一段文字
+    # 1) 清除行尾孤立竖线 `|` / `｜`（如无起止日期时模型多打的末尾竖线）
+    # 2) 若标题行（含 `**...**` 和日期）紧跟 `主修方向` / `相关课程` 等说明行且缺空行，自动拆成独立段落以保证日期右对齐
+    # 3) 确保非列表行紧跟 `- ` / `* ` 列表项时自动补一个空行，防止 Python-Markdown 把项目符号压扁成一段文字
     fixed_lines = []
-    for ln in text.splitlines():
+    for raw_ln in text.splitlines():
+        ln = re.sub(r"\s*[|｜]\s*$", "", raw_ln)
         is_bullet = bool(re.match(r"^\s*[-*+]\s+", ln))
         if fixed_lines:
             prev = fixed_lines[-1]

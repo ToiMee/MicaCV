@@ -4,6 +4,8 @@ MicaCV | Local-First Progressive AI Job Copilot Canvas
 """
 
 import csv
+import difflib
+import html as html_lib
 import io
 import json
 import re
@@ -997,6 +999,44 @@ def _restore_session_snapshot(data: dict):
             st.session_state[k] = data[k]
 
 
+def _render_v1_v2_diff_html(v1_md: str, v2_md: str) -> str:
+    """将 V1 与 V2 简历正文生成高可读性红绿逐行 Diff HTML（避免窄列塞两栏导致字体爆行）。"""
+    v1_lines = [ln.strip() for ln in v1_md.splitlines() if ln.strip()]
+    v2_lines = [ln.strip() for ln in v2_md.splitlines() if ln.strip()]
+    rows = []
+    changed_cnt = 0
+    for line in difflib.ndiff(v1_lines, v2_lines):
+        code = line[:2]
+        text = html_lib.escape(line[2:])
+        if code == "- ":
+            changed_cnt += 1
+            rows.append(
+                f"<div style='background:#FEF2F2;color:#991B1B;border-left:3px solid #DC2626;"
+                f"padding:5px 9px;margin:4px 0;border-radius:4px;font-size:12.8px;line-height:1.55;text-decoration:line-through;'>"
+                f"<strong>V1 删：</strong>{text}</div>"
+            )
+        elif code == "+ ":
+            changed_cnt += 1
+            rows.append(
+                f"<div style='background:#ECFDF5;color:#065F46;border-left:3px solid #059669;"
+                f"padding:5px 9px;margin:4px 0;border-radius:4px;font-size:12.8px;line-height:1.55;'>"
+                f"<strong>V2 增：</strong>{text}</div>"
+            )
+        elif code == "  ":
+            rows.append(
+                f"<div style='color:#71717A;padding:3px 9px;margin:2px 0;font-size:12.2px;line-height:1.5;'>"
+                f"{text}</div>"
+            )
+    if changed_cnt == 0:
+        return "<div style='padding:12px;color:#52525B;font-size:13px;'>V1 与 V2 正文完全一致。</div>"
+    return (
+        "<div style='background:#FFFFFF;border:1px solid #E4E4DE;border-radius:8px;padding:10px 12px;"
+        "max-height:430px;overflow-y:auto;font-family:Inter,Microsoft YaHei,sans-serif;'>"
+        + "".join(rows)
+        + "</div>"
+    )
+
+
 def _fmt_ab_scores(scores: dict | None) -> str:
     """将 A/B 评审原始字典格式化为简洁中文评分，避免前端露出 Python `{}` 字典字符。"""
     if not isinstance(scores, dict):
@@ -1851,7 +1891,7 @@ if st.session_state["view_mode"] == "agent":
                         st.session_state["active_resume_ver"] = "V2"
                         st.rerun()
 
-                    tab_ed, tab_cmp = st.tabs([f"直接修改当前正文（{cur_ver}）", "V1 vs V2 并排对比"])
+                    tab_ed, tab_cmp = st.tabs([f"直接修改当前正文（{cur_ver}）", "V1 vs V2 差异对比"])
                     with tab_ed:
                         body_part, notes_part = _split_resume_and_advisor_notes(st.session_state["edited_resume_md"])
                         ed_key = f"node05_editor_{st.session_state['job_id']}_{cur_ver}"
@@ -1868,15 +1908,9 @@ if st.session_state["view_mode"] == "agent":
                     with tab_cmp:
                         v1_clean_cmp = clean_resume_md_for_export(st.session_state["v1_resume_md"])
                         v2_clean_cmp = clean_resume_md_for_export(st.session_state["v2_resume_md"])
-                        cc1, cc2 = st.columns(2, gap="small")
-                        with cc1:
-                            st.markdown("**V1 初稿**")
-                            with st.container(height=420, border=True):
-                                st.markdown(v1_clean_cmp)
-                        with cc2:
-                            st.markdown("**V2 精修版**")
-                            with st.container(height=420, border=True):
-                                st.markdown(v2_clean_cmp)
+                        st.caption("红底删除线为 V1 原文，绿底为 V2 新增/改写内容，一眼定位改动点：")
+                        st.markdown(_render_v1_v2_diff_html(v1_clean_cmp, v2_clean_cmp), unsafe_allow_html=True)
+                        st.checkbox("在页面最下方全宽并排查看 V1 vs V2 完整 A4 对比", value=False, key="full_v1v2_side_toggle")
                 else:
                     st.markdown("**直接修改简历正文（Markdown，实时联动右侧 A4 预览）**")
                     body_part, notes_part = _split_resume_and_advisor_notes(st.session_state["edited_resume_md"])
@@ -2005,6 +2039,28 @@ if st.session_state["view_mode"] == "agent":
             if st.session_state.get("full_a4_toggle"):
                 st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
                 components.html(framed_html, height=1180, scrolling=True)
+
+            if st.session_state.get("full_v1v2_side_toggle") and st.session_state.get("v2_resume_md"):
+                st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+                st.markdown("**全宽 V1 初稿 vs V2 精修版 并排 A4 对比**")
+                fw1, fw2 = st.columns(2, gap="medium")
+                for col_w, ver_lbl, ver_md in (
+                    (fw1, "V1 初稿", st.session_state["v1_resume_md"]),
+                    (fw2, "V2 精修版", st.session_state["v2_resume_md"]),
+                ):
+                    with col_w:
+                        st.caption(ver_lbl)
+                        v_html = render_resume_html(
+                            clean_md=clean_resume_md_for_export(ver_md),
+                            candidate_name=exp_name or ("姓名" if lang == "ZH" else "Your Name"),
+                            contact_line=exp_contact or "Phone | Email | GitHub",
+                            subtitle_line=exp_sub,
+                            lang=lang,
+                            photo_bytes=photo_bytes,
+                            photo_mime=photo_mime,
+                        )
+                        v_framed = v_html.replace("<body>", a4_shell_start).replace("</body>", a4_shell_end)
+                        components.html(v_framed, height=860, scrolling=True)
 
 
 # ======================== 视图 B：事实库管理（含事实库来源切换） ========================
