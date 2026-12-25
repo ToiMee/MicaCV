@@ -18,10 +18,10 @@ import markdown as md_lib
 from pypdf import PdfReader
 
 BROWSER_CANDIDATES = [
-    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 ]
 
 
@@ -99,6 +99,7 @@ def render_resume_html(
     lang: str = "ZH",
     photo_bytes: bytes | None = None,
     photo_mime: str = "image/jpeg",
+    compact: bool = False,
 ) -> str:
     """
     将纯净简历 Markdown 渲染为单栏、A4 一页纸优化、ATS 友好的专业排版 HTML。
@@ -142,6 +143,13 @@ def render_resume_html(
             </header>
             """
 
+    page_margin = "7mm 11.5mm" if compact else "8.5mm 12.5mm"
+    base_fs = "8.05pt" if compact else "8.65pt"
+    base_lh = "1.31" if compact else "1.39"
+    h2_margin = "5pt 0 2.5pt 0" if compact else "6.2pt 0 3.2pt 0"
+    entry_margin = "3.5pt 0 1.2pt 0" if compact else "4.5pt 0 1.5pt 0"
+    li_mb = "1.2pt" if compact else "1.8pt"
+
     return f"""<!DOCTYPE html>
 <html lang="{ 'zh-CN' if is_zh else 'en' }">
 <head>
@@ -149,15 +157,15 @@ def render_resume_html(
 <style>
   @page {{
     size: A4;
-    margin: 9.5mm 13mm;
+    margin: {page_margin};
   }}
   * {{
     box-sizing: border-box;
   }}
   body {{
     font-family: {font_family};
-    font-size: 9pt;
-    line-height: 1.44;
+    font-size: {base_fs};
+    line-height: {base_lh};
     color: #1a1d21;
     margin: 0;
     padding: 0;
@@ -210,14 +218,14 @@ def render_resume_html(
     justify-content: space-between;
     align-items: baseline;
     gap: 10pt;
-    margin: 5pt 0 1.8pt 0;
+    margin: {entry_margin};
     page-break-after: avoid;
   }}
   .entry-title {{
     color: #111418;
   }}
   .entry-date {{
-    font-size: 8.5pt;
+    font-size: 8.3pt;
     color: #4b5563;
     white-space: nowrap;
     flex-shrink: 0;
@@ -227,35 +235,35 @@ def render_resume_html(
     text-decoration: underline;
   }}
   h2 {{
-    font-size: 10.4pt;
+    font-size: 10pt;
     font-weight: 700;
     color: #0f172a;
     border-bottom: 0.9pt solid #cbd5e1;
-    padding-bottom: 1.8pt;
-    margin: 7.5pt 0 4pt 0;
+    padding-bottom: 1.5pt;
+    margin: {h2_margin};
     page-break-after: avoid;
   }}
   .resume-header + h2 {{
-    margin-top: 3.5pt;
+    margin-top: 3pt;
   }}
   h3 {{
-    font-size: 10pt;
+    font-size: 9.6pt;
     font-weight: 700;
     color: #111827;
-    margin: 7pt 0 2.5pt 0;
+    margin: 5pt 0 2pt 0;
     page-break-after: avoid;
   }}
   p {{
-    margin: 2.5pt 0 4pt 0;
+    margin: 1.5pt 0 2.8pt 0;
     text-wrap: pretty;
     line-break: strict;
   }}
   ul {{
-    margin: 2pt 0 5pt 0;
-    padding-left: 15pt;
+    margin: 1.5pt 0 3.5pt 0;
+    padding-left: 14pt;
   }}
   li {{
-    margin-bottom: 2.5pt;
+    margin-bottom: {li_mb};
     text-align: justify;
     text-wrap: pretty;
     line-break: strict;
@@ -291,40 +299,44 @@ def export_resume_pdf(
     """将确认后的 Markdown 简历一键渲染为单栏矢量 PDF，并返回页数巡检结果。"""
     browser = _find_headless_browser()
     clean_md = clean_resume_md_for_export(full_md)
-    html_str = render_resume_html(
-        clean_md,
-        candidate_name=candidate_name,
-        contact_line=contact_line,
-        subtitle_line=subtitle_line,
-        lang=lang,
-        photo_bytes=photo_bytes,
-        photo_mime=photo_mime,
-    )
-
     output_pdf_path = Path(output_pdf_path).resolve()
     output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        html_file = Path(tmp_dir) / "resume.html"
-        html_file.write_text(html_str, encoding="utf-8")
-        file_uri = html_file.as_uri()
+    def _print_once(compact_flag: bool) -> tuple[int, int]:
+        html_s = render_resume_html(
+            clean_md,
+            candidate_name=candidate_name,
+            contact_line=contact_line,
+            subtitle_line=subtitle_line,
+            lang=lang,
+            photo_bytes=photo_bytes,
+            photo_mime=photo_mime,
+            compact=compact_flag,
+        )
+        with tempfile.TemporaryDirectory(dir=str(output_pdf_path.parent)) as tmp_dir:
+            html_file = Path(tmp_dir) / "resume.html"
+            html_file.write_text(html_s, encoding="utf-8")
+            cmd = [
+                browser,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--no-first-run",
+                "--disable-extensions",
+                "--no-pdf-header-footer",
+                f"--print-to-pdf={output_pdf_path}",
+                html_file.as_uri(),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
+            if proc.returncode != 0 or not output_pdf_path.exists():
+                raise RuntimeError(f"PDF 渲染失败 (code={proc.returncode}): {proc.stderr[:300]}")
+        rd = PdfReader(str(output_pdf_path))
+        return len(rd.pages), sum(len(p.extract_text() or "") for p in rd.pages)
 
-        cmd = [
-            browser,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--no-pdf-header-footer",
-            f"--print-to-pdf={output_pdf_path}",
-            file_uri,
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if proc.returncode != 0 or not output_pdf_path.exists():
-            raise RuntimeError(f"PDF 渲染失败 (code={proc.returncode}): {proc.stderr[:300]}")
-
-    reader = PdfReader(str(output_pdf_path))
-    page_count = len(reader.pages)
-    extracted_chars = sum(len(p.extract_text() or "") for p in reader.pages)
+    page_count, extracted_chars = _print_once(compact_flag=False)
+    # 若超出 1 页，自动触发一次紧凑排版重渲染，尽量锁死严格 1 页 A4
+    if page_count > 1:
+        page_count, extracted_chars = _print_once(compact_flag=True)
 
     return {
         "pdf_path": str(output_pdf_path),
