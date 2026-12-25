@@ -2151,14 +2151,41 @@ elif st.session_state["view_mode"] == "vault":
                 for c in cards:
                     m = c["meta"]
                     tag_core = " [核心]" if m.get("is_core") else ""
-                    with st.expander(f"{m.get('category', '').upper()} · {m.get('title')}{tag_core}"):
-                        c1, c2 = st.columns([1, 2])
+                    period_str = str(m.get("period") or "").strip()
+                    period_tag = f" · {period_str}" if period_str else " · 未填时间"
+                    with st.expander(f"{m.get('category', '').upper()} · {m.get('title')}{period_tag}{tag_core}"):
+                        c1, c2, c3 = st.columns([1.0, 1.35, 1.15])
                         new_core = c1.checkbox("标为核心经历", value=bool(m.get("is_core")), key=f"core_{m['id']}")
                         if new_core != bool(m.get("is_core")):
                             update_card_frontmatter(c["file_path"], {"is_core": new_core})
                             st.rerun()
-                        c2.caption(f"已核实技能：{', '.join(m.get('verified_skills', [])) or '无'}")
+                        new_period = c2.text_input(
+                            "时间段",
+                            value=period_str,
+                            placeholder="如：2025.06–2025.08",
+                            key=f"period_{m['id']}",
+                        )
+                        cat_opts = ["internship", "project", "education", "research", "campus", "domain_profile"]
+                        cur_cat = m.get("category", "project")
+                        if cur_cat not in cat_opts:
+                            cat_opts.append(cur_cat)
+                        cat_labels = {
+                            "internship": "正式实习 (internship)",
+                            "project": "项目实践 (project)",
+                            "education": "教育背景 (education)",
+                            "research": "学术研究 (research)",
+                            "campus": "校园/个人账号 (campus)",
+                            "domain_profile": "个人背景总卡 (domain_profile)",
+                        }
+                        new_cat = c3.selectbox(
+                            "分类",
+                            cat_opts,
+                            index=cat_opts.index(cur_cat),
+                            format_func=lambda k: cat_labels.get(k, k),
+                            key=f"cat_{m['id']}",
+                        )
                         st.caption(
+                            f"已核实技能：{', '.join(m.get('verified_skills', [])) or '无'}  ｜  "
                             f"已核实指标：{', '.join(m.get('verified_metrics', [])) or '暂无'}  ｜  "
                             f"已记跳过：{', '.join(m.get('not_for', [])) or '无'}"
                         )
@@ -2179,9 +2206,13 @@ elif st.session_state["view_mode"] == "vault":
                                     st.rerun()
                         edited_body = st.text_area("原始事实与补充细节", value=c["body"], height=130, key=f"body_{m['id']}")
                         if st.button("保存卡片修改", key=f"save_{m['id']}"):
-                            yaml_block = yaml.safe_dump(m, allow_unicode=True, sort_keys=False).strip()
+                            updated_meta = dict(m)
+                            updated_meta["period"] = new_period.strip()
+                            updated_meta["category"] = new_cat
+                            yaml_block = yaml.safe_dump(updated_meta, allow_unicode=True, sort_keys=False).strip()
                             Path(c["file_path"]).write_text(f"---\n{yaml_block}\n---\n\n{edited_body.strip()}\n", encoding="utf-8")
-                            st.toast("已保存至本地卡片。")
+                            st.toast("已保存时间、分类与正文至本地卡片。")
+                            st.rerun()
 
                 if len(cards) >= 2:
                     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
