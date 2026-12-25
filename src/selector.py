@@ -188,9 +188,10 @@ def score_and_tier_experiences(
     tier_rank = {"strong": 0, "borderline": 1, "skip": 2}
     ranked.sort(key=lambda x: (tier_rank.get(x["tier"], 1), -x["effective_score"]))
 
-    # 实习与项目分桶默认勾选（总计最多 6 条）：
-    # 只要事实库存在非 not_for 正式实习，默认至少保留最相关的 2 段实习（不垂直也提炼可迁移能力），
-    # 其余名额由高相关项目补足至 6 条，保证简历既有正式职场背书又能充实填满一页 A4 纸！
+    # 3 类分桶智能默认勾选（1.正式实习 2.项目与科研 3.个人实践/商业与自媒体，总计最多 6 条）：
+    # - 正式实习（internship）保底勾选最相关的前 2 段（不垂直也提炼可迁移能力）；
+    # - 个人实践（practice/campus，如电商运营、自媒体）与项目科研（project/research）同台按相关性竞争，
+    #   且若存在高相关个人实践且总名额未满时确保不被埋没，充实填满一页 A4 纸！
     for item in ranked:
         item["selected"] = False
 
@@ -198,7 +199,7 @@ def score_and_tier_experiences(
         x for x in ranked
         if x["category"] == "internship" and "[命中已记住偏好" not in x["reason"]
     ]
-    eligible_others = [
+    eligible_non_interns = [
         x for x in ranked
         if x["category"] != "internship" and "[命中已记住偏好" not in x["reason"]
     ]
@@ -208,13 +209,13 @@ def score_and_tier_experiences(
     for it in eligible_interns[:2]:
         it["selected"] = True
         picked_ids.add(it["id"])
-    # 2) 再按相关性勾选项目/实践经历，凑足至 6 条
-    for it in eligible_others:
+    # 2) 再从项目 + 个人实践中按相关性高分顺位补足至 6 条
+    for it in eligible_non_interns:
         if len(picked_ids) >= 6:
             break
         it["selected"] = True
         picked_ids.add(it["id"])
-    # 3) 若项目不足导致总数仍小于 6，再用剩余实习补足
+    # 3) 若项目/实践不足导致总数仍小于 6，再用剩余实习补足
     for it in eligible_interns[2:]:
         if len(picked_ids) >= 6:
             break

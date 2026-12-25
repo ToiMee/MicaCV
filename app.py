@@ -1505,11 +1505,11 @@ if st.session_state["view_mode"] == "agent":
                     f'</div>',
                     unsafe_allow_html=True,
                 )
-                st.caption("已将「正式实习」与「项目实践」分开分层（默认保留最相关实习 + 项目共 6 条，可自由增删），确认后将自动生成一页纸定制简历与独立评审。")
+                st.caption("已按「1. 正式实习 / 2. 项目与科研 / 3. 个人实践经历」三类清晰分层（默认保底留 2 段实习 + 高相关项目与实践共 6 条，可自由增删）。")
 
                 col_sel, col_gap = st.columns([1.28, 1], gap="large")
                 with col_sel:
-                    st.markdown("**1. 经历分层建议**（实习与项目分开展示，最终决定权归你）")
+                    st.markdown("**1. 经历分层建议**（三类独立分区展示，最终决定权归你）")
                     sel = st.session_state["selection_result"]
                     new_selected = []
 
@@ -1554,16 +1554,25 @@ if st.session_state["view_mode"] == "agent":
                             st.markdown("<hr style='margin:7px 0;border:none;border-top:1px solid #F1F1EE;'/>", unsafe_allow_html=True)
 
                     intern_items = [x for x in sel["candidates"] if x.get("category") == "internship"]
-                    proj_items = [x for x in sel["candidates"] if x.get("category") != "internship"]
+                    proj_items = [x for x in sel["candidates"] if x.get("category") in {"project", "research"}]
+                    practice_items = [
+                        x for x in sel["candidates"]
+                        if x.get("category") not in {"internship", "project", "research"}
+                    ]
                     _render_candidate_list(
                         intern_items,
-                        f"实习经历（共 {len(intern_items)} 段）",
-                        "即使与目标岗不完全垂直，也会自动提炼可迁移的职场执行与协同能力（默认至少保底勾选 2 段）。",
+                        f"1. 正式实习（共 {len(intern_items)} 段）",
+                        "外部企业/机构正式实习；即使不完全垂直也会提炼可迁移职场能力（默认保底勾选前 2 段）。",
                     )
                     _render_candidate_list(
                         proj_items,
-                        f"项目与实践经历（共 {len(proj_items)} 段）",
-                        "按与目标 JD 的相关性排序，自动补足至共 6 段以充实一页纸版面。",
+                        f"2. 项目与科研（共 {len(proj_items)} 段）",
+                        "独立软件/AI 产品、开源项目、数据分析与课程研究项目。",
+                    )
+                    _render_candidate_list(
+                        practice_items,
+                        f"3. 个人实践与校园经历（共 {len(practice_items)} 段）",
+                        "跨境电商运营、自媒体内容创作、社团与个人商业实践（不占用正式实习名额，与项目同台按相关性入选）。",
                     )
 
                     st.session_state["selected_ids"] = new_selected
@@ -2221,16 +2230,17 @@ elif st.session_state["view_mode"] == "vault":
                             placeholder="如：2025.06–2025.08",
                             key=f"period_{m['id']}",
                         )
-                        cat_opts = ["internship", "project", "education", "research", "campus", "domain_profile"]
+                        cat_opts = ["internship", "project", "practice", "research", "campus", "education", "domain_profile"]
                         cur_cat = m.get("category", "project")
                         if cur_cat not in cat_opts:
                             cat_opts.append(cur_cat)
                         cat_labels = {
-                            "internship": "正式实习 (internship)",
-                            "project": "项目实践 (project)",
+                            "internship": "1. 正式实习 (internship)",
+                            "project": "2. 项目经历 (project)",
+                            "practice": "3. 个人实践/商业与自媒体 (practice)",
+                            "research": "2. 学术研究 (research)",
+                            "campus": "3. 校园/自媒体经历 (campus)",
                             "education": "教育背景 (education)",
-                            "research": "学术研究 (research)",
-                            "campus": "校园/个人账号 (campus)",
                             "domain_profile": "个人背景总卡 (domain_profile)",
                         }
                         new_cat = c3.selectbox(

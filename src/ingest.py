@@ -44,7 +44,7 @@ JSON 每个元素的结构如下：
 {{
   "slug": "简短英文标识如 mica_space",
   "title": "经历或项目名称",
-  "category": "internship | project | research | campus | education",
+  "category": "internship | project | practice | research | education",
   "org": "公司/学校/个人项目",
   "role": "担任角色",
   "period": "时间段（原文没写则留空）",
@@ -53,6 +53,12 @@ JSON 每个元素的结构如下：
   "verified_metrics": ["原文明确出现的数字指标1"],
   "raw_facts": ["保留原意的事实条目1", "保留原意的事实条目2"]
 }}
+
+【category 严格分类规范（三类经历清晰区分）】
+- `internship`：**仅限**在正式公司、研究院、博物馆等外部雇主机构的正式实习经历；
+- `project` / `research`：独立软件/AI 产品开发、开源项目、课程建模与科研项目；
+- `practice`：个人商业/电商实践（如 TikTok Shop / 淘宝店）、自媒体账号运营（B站/小红书等）、社团与校园组织经历（**严禁把个人电商或个人自媒体归为 `internship`！**）；
+- `education`：教育背景。
 
 【待拆解简历原文】
 {resume_text}
@@ -260,7 +266,7 @@ def parse_and_merge_resume_to_vault(
     "merge_into_id": "已有卡片的 id 或 null",
     "slug": "简短英文标识（仅新卡片使用）",
     "title": "经历或项目名称",
-    "category": "internship | project | research | campus | education",
+    "category": "internship | project | practice | research | education（正式雇主实习填 internship；产品/科研项目填 project/research；个人商业/电商/自媒体/社团实践填 practice，严禁混入 internship）",
     "org": "公司/学校/个人项目",
     "role": "担任角色",
     "period": "时间段",
