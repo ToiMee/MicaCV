@@ -81,7 +81,7 @@ st.markdown(
   .block-container {
     padding-top: 1.4rem !important;
     padding-bottom: 4rem !important;
-    max-width: 1180px;
+    max-width: 1280px;
   }
 
   /* 顶部三分区：无边框、透明底、放大字号、选中态底部炭黑细线 */
@@ -1775,7 +1775,7 @@ if st.session_state["view_mode"] == "agent":
                     st.session_state["view_mode"] = "vault"
                     st.rerun()
 
-            col_edit, col_sheet = st.columns([1.22, 1.38], gap="large")
+            col_edit, col_sheet = st.columns([1.0, 1.52], gap="large")
             with col_edit:
                 # 若已生成 V2，在左侧直接给出 V1 vs V2 验收结论、切换按钮与并排原文对比
                 if st.session_state["refine_done"] and st.session_state.get("v2_resume_md"):
@@ -1943,11 +1943,46 @@ if st.session_state["view_mode"] == "agent":
                     photo_bytes=photo_bytes,
                     photo_mime=photo_mime,
                 )
-                framed_html = preview_html.replace(
-                    "<body>",
-                    "<body style='background:#EAEAE5;padding:18px;margin:0;'><div style='background:#FFFFFF;max-width:760px;margin:0 auto;padding:30px 36px;box-shadow:0 4px 18px rgba(0,0,0,0.08);border-radius:3px;'>",
-                ).replace("</body>", "</div></body>")
-                components.html(framed_html, height=760, scrolling=True)
+                # 真实 A4 尺寸（794px × 1123px = 210mm × 297mm @96dpi）按列宽等比缩放，保证每一行断行与导出 PDF 100% 一致
+                a4_shell_start = (
+                    "<body style='background:#EAEAE5;margin:0;padding:14px 0;overflow-x:hidden;'>"
+                    "<div id='a4-stage' style='width:100%;display:flex;justify-content:center;'>"
+                    "<div id='a4-wrap' style='position:relative;transform-origin:top center;'>"
+                    "<div id='a4-paper' style='position:relative;width:794px;min-height:1123px;background:#FFFFFF;"
+                    "padding:36px 49px;box-shadow:0 4px 20px rgba(0,0,0,0.10);border-radius:2px;'>"
+                    "<div style='position:absolute;left:0;right:0;top:1123px;border-top:1px dashed #D4D4CE;"
+                    "pointer-events:none;text-align:right;font-size:10px;color:#A1A1AA;padding:2px 8px 0 0;'>"
+                    "A4 第 1 页底线</div>"
+                )
+                a4_shell_end = (
+                    "</div></div></div>"
+                    "<script>"
+                    "function fitA4(){"
+                    "  var stage=document.getElementById('a4-stage');"
+                    "  var wrap=document.getElementById('a4-wrap');"
+                    "  var paper=document.getElementById('a4-paper');"
+                    "  if(!stage||!wrap||!paper)return;"
+                    "  var avail=Math.max(320, stage.clientWidth - 24);"
+                    "  var scale=Math.min(1, avail / 794);"
+                    "  wrap.style.transform='scale('+scale+')';"
+                    "  wrap.style.width='794px';"
+                    "  stage.style.height=Math.ceil(paper.offsetHeight * scale + 24) + 'px';"
+                    "}"
+                    "window.addEventListener('resize', fitA4);"
+                    "window.addEventListener('load', fitA4);"
+                    "setTimeout(fitA4, 50); setTimeout(fitA4, 250);"
+                    "</script></body>"
+                )
+                framed_html = preview_html.replace("<body>", a4_shell_start).replace("</body>", a4_shell_end)
+                full_a4_mode = st.checkbox("下方展开 1:1 全宽原比例 A4 纸面", value=False, key="full_a4_toggle")
+                if not full_a4_mode:
+                    components.html(framed_html, height=960, scrolling=True)
+                else:
+                    st.caption("已切换至下方全宽 1:1 真实 A4 纸面预览。")
+
+            if st.session_state.get("full_a4_toggle"):
+                st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+                components.html(framed_html, height=1180, scrolling=True)
 
 
 # ======================== 视图 B：事实库管理（含事实库来源切换） ========================
