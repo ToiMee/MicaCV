@@ -10,10 +10,13 @@ MicaCV | Step 3.5（V1.1 升级）：JD 自动定岗 + 主动缺口采访（Acti
 
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 import yaml
 from src.llm_client import call_llm
 from src.selector import update_card_frontmatter
+
+DATED_SUPP_RE = re.compile(r"^- \[(\d{4}-\d{2}-\d{2})\]\s+(.+)$")
 
 METRIC_EXTRACT_RE = re.compile(
     r"(?:\d+(?:\.\d+)?\s*(?:%|％|倍|万|萬|千|亿|k\+|M\+|名|人|份|家|个|區|区|天|周|月|小时|ms|s|star|stars|条|轮))",
@@ -196,17 +199,73 @@ def _sync_verified_metrics(card_path: Path, new_metrics: list[str]):
         update_card_frontmatter(str(card_path), {"verified_metrics": merged})
 
 
+def extract_dated_supplements(card_body: str) -> list[dict]:
+    """提取卡片中所有带日期标签的沉淀补充（如 `- [2026-12-25] ...`），便于展示与单条撤回。"""
+    items = []
+    for ln in card_body.splitlines():
+        m = DATED_SUPP_RE.match(ln.strip())
+        if m:
+            items.append({
+                "date": m.group(1),
+                "text": m.group(2).strip(),
+                "raw_line": ln.strip(),
+            })
+    return items
+
+
+def rollback_dated_supplement(card_path: str | Path, raw_line: str) -> dict:
+    """从卡片中精确撤回一条带日期的补充，并自动清理仅由该条带入的 verified_metrics。"""
+    p = Path(card_path)
+    if not p.exists():
+        return {"removed": False, "removed_metrics": []}
+    raw = p.read_text(encoding="utf-8")
+    target = raw_line.strip()
+    new_lines = []
+    removed = False
+    for ln in raw.splitlines():
+        if not removed and ln.strip() == target:
+            removed = True
+            continue
+        new_lines.append(ln)
+    if not removed:
+        return {"removed": False, "removed_metrics": []}
+
+    new_raw = "\n".join(new_lines).rstrip() + "\n"
+    p.write_text(new_raw, encoding="utf-8")
+
+    # 若该条补充曾带入新指标且在剩余正文中已不再出现，则一并从 YAML verified_metrics 中回退
+    removed_metrics = []
+    cand_metrics = METRIC_EXTRACT_RE.findall(target)
+    if cand_metrics:
+        m = re.match(r"^---\s*\n(.*?)\n---\s*\n(.*)$", new_raw, re.S)
+        if m:
+            meta = yaml.safe_load(m.group(1)) or {}
+            body_rest = m.group(2)
+            cur_metrics = list(meta.get("verified_metrics") or [])
+            kept = []
+            for mt in cur_metrics:
+                if mt in cand_metrics and mt not in body_rest:
+                    removed_metrics.append(mt)
+                else:
+                    kept.append(mt)
+            if removed_metrics:
+                update_card_frontmatter(str(p), {"verified_metrics": kept})
+
+    return {"removed": True, "removed_metrics": removed_metrics}
+
+
 def apply_gap_answers_to_vault(
     answers: list[dict],
     cards: list[dict],
     vault_dir: Path,
 ) -> list[str]:
     """
-    将用户填写的真实补充信息原位合并回对应的老卡片文件（绝不每次新建零散文件，且自动去重）：
-    - 若对应已有实习/项目/教育卡片：直接追加到该老文件的 `## 人工补充细节`，并同步 `verified_metrics`；
-    - 若属于跨经历的通用行业兴趣/AI 实践：始终统一归档进唯一的 `exp_00_domain_profile.md` 并同步指标。
+    将用户勾选沉淀的真实补充信息原位追加回对应的老卡片文件（绝不新建零散文件、自动去重、只标纯日期、绝不夹带 JD 文本）：
+    - 若对应已有实习/项目/教育卡片：追加 `- [YYYY-MM-DD] ...` 至该老文件的 `## 人工补充细节`，并同步 `verified_metrics`；
+    - 若属于跨经历的通用行业兴趣/AI 实践：统一追加 `- [YYYY-MM-DD] ...` 至唯一的 `exp_00_domain_profile.md` 并同步指标。
     """
     updated_files = []
+    today = datetime.now().strftime("%Y-%m-%d")
 
     for item in answers:
         ans_text = str(item.get("answer", "")).strip()
@@ -215,19 +274,18 @@ def apply_gap_answers_to_vault(
         target_id = item.get("target_card_id", "domain_profile")
         new_metrics = METRIC_EXTRACT_RE.findall(ans_text)
         target_card = resolve_target_card(target_id, cards)
+        line = f"- [{today}] {ans_text}"
 
         if target_card is not None:
             p = Path(target_card["file_path"])
             raw = p.read_text(encoding="utf-8")
             if ans_text not in raw:
-                line = f"- {ans_text}"
                 p.write_text(_append_line_under_supplement(raw, line), encoding="utf-8")
                 updated_files.append(str(p))
             _sync_verified_metrics(p, new_metrics)
         else:
-            # 跨经历通用背景/行业洞察：始终只复用唯一的 exp_00_domain_profile.md，只写用户纯事实，绝不夹带 JD/公司提问前缀
+            # 跨经历通用背景/行业洞察：始终只复用唯一的 exp_00_domain_profile.md，只写纯日期+纯事实
             profile_path = vault_dir / "exp_00_domain_profile.md"
-            line = f"- {ans_text}"
             if not profile_path.exists():
                 fm = {
                     "id": "exp_00_domain_profile",
@@ -246,7 +304,7 @@ def apply_gap_answers_to_vault(
                 profile_path.write_text(
                     f"---\n{yaml_block}\n---\n\n"
                     f"# 个人垂直领域深度体验与行业洞察\n\n"
-                    f"## 原始事实记录（Truth Ledger — 唯一通用背景总卡，持续原位追加）\n"
+                    f"## 人工补充细节\n"
                     f"{line}\n",
                     encoding="utf-8",
                 )
@@ -254,7 +312,7 @@ def apply_gap_answers_to_vault(
             else:
                 raw = profile_path.read_text(encoding="utf-8")
                 if ans_text not in raw:
-                    profile_path.write_text(raw.rstrip() + f"\n{line}\n", encoding="utf-8")
+                    profile_path.write_text(_append_line_under_supplement(raw, line), encoding="utf-8")
                     updated_files.append(str(profile_path))
                 _sync_verified_metrics(profile_path, new_metrics)
 

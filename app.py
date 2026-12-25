@@ -26,8 +26,10 @@ from src.ingest import load_resume_text, merge_into_existing_card, parse_and_mer
 from src.interviewer import (
     METRIC_EXTRACT_RE,
     apply_gap_answers_to_vault,
+    extract_dated_supplements,
     generate_gap_questions,
     resolve_target_card,
+    rollback_dated_supplement,
 )
 from src.llm_client import _get_api_key, extract_jd_from_images
 from src.pdf_exporter import clean_resume_md_for_export, export_resume_pdf, render_resume_html
@@ -674,7 +676,6 @@ def _worker_stage2(
     selected_ids: list,
     answers_payload: list,
     gap_answers: dict,
-    save_gap_to_vault: bool,
     cards: list,
     vault_dir: Path,
     out_dir: Path,
@@ -685,29 +686,33 @@ def _worker_stage2(
     auto_gen_provider = "deepseek" if lang == "ZH" else "gemini"
     auto_judge_provider = "gemini" if auto_gen_provider == "deepseek" else "deepseek"
 
+    to_vault = [a for a in answers_payload if a.get("save_to_vault") and str(a.get("answer", "")).strip()]
+    ephemeral_only = [a for a in answers_payload if not a.get("save_to_vault") and str(a.get("answer", "")).strip()]
+
+    updated = apply_gap_answers_to_vault(to_vault, cards, vault_dir) if to_vault else []
     ephemeral_cards = []
-    if save_gap_to_vault:
-        updated = apply_gap_answers_to_vault(answers_payload, cards, vault_dir)
-        if updated:
-            job["logs"].append(f"01 · 已将真实补充原位追加回 {len(updated)} 张老卡片（去重合并，未新建碎文件）。")
-    else:
-        non_empty = [a for a in answers_payload if str(a.get("answer", "")).strip()]
-        if non_empty:
-            lines = [f"- {a['answer'].strip()}" for a in non_empty]
-            ephemeral_metrics = []
-            for a in non_empty:
-                ephemeral_metrics.extend(METRIC_EXTRACT_RE.findall(str(a["answer"])))
-            ephemeral_cards.append({
-                "meta": {
-                    "id": "ephemeral_gap_note",
-                    "title": "本次投递临时补充事实（不写入本地事实库）",
-                    "category": "domain_profile",
-                    "verified_skills": [],
-                    "verified_metrics": list(dict.fromkeys(ephemeral_metrics)),
-                },
-                "body": "\n".join(lines),
-            })
-            job["logs"].append("01 · 本次补充仅用于当前简历生成，未改动本地事实库。")
+    if ephemeral_only:
+        lines = [f"- {a['answer'].strip()}" for a in ephemeral_only]
+        ephemeral_metrics = []
+        for a in ephemeral_only:
+            ephemeral_metrics.extend(METRIC_EXTRACT_RE.findall(str(a["answer"])))
+        ephemeral_cards.append({
+            "meta": {
+                "id": "ephemeral_gap_note",
+                "title": "本次投递临时补充事实（不写入本地事实库）",
+                "category": "domain_profile",
+                "verified_skills": [],
+                "verified_metrics": list(dict.fromkeys(ephemeral_metrics)),
+            },
+            "body": "\n".join(lines),
+        })
+
+    if updated and ephemeral_only:
+        job["logs"].append(f"01 · 已带日期沉淀进 {len(updated)} 张老卡片；另有 {len(ephemeral_only)} 条仅用于本次简历，未改动事实库。")
+    elif updated:
+        job["logs"].append(f"01 · 已带日期原位沉淀进 {len(updated)} 张老卡片（可在事实库随时单条撤回）。")
+    elif ephemeral_only:
+        job["logs"].append(f"01 · {len(ephemeral_only)} 条补充仅用于本次简历生成，未写入本地事实库。")
 
     fresh_cards = load_vault_cards(vault_dir)
     cmap = {c["meta"]["id"]: c for c in fresh_cards}
@@ -1418,24 +1423,29 @@ if st.session_state["view_mode"] == "agent":
                         st.caption(f"温和提示：当前勾选 {len(new_selected)} 段经历，导出时请注意一页纸篇幅。")
 
                 with col_gap:
-                    st.markdown("**2. 主动缺口采访**（可选：输入内容自动暂存，返回重选不丢失）")
+                    st.markdown("**2. 主动缺口采访**（可选：默认仅用于本次简历，勾选才带日期沉淀入库）")
                     answers_payload = []
                     saved_gap_map = st.session_state.get("gap_answers") or {}
                     for q in st.session_state["gap_questions"]:
                         qid = q["qid"]
                         matched_card = resolve_target_card(q.get("target_card_id", ""), cards)
-                        dest_hint = (
-                            f"追加至已有卡片：{matched_card['meta'].get('title')}"
+                        dest_short = (
+                            matched_card["meta"].get("title")
                             if matched_card
-                            else "追加至唯一的「个人背景总卡」（不新建碎文件）"
+                            else "个人背景总卡"
                         )
                         st.markdown(f"**{qid}** · {q['question']}")
-                        st.caption(f"参考：{q['example_answer']} ｜ {dest_hint}")
+                        st.caption(f"参考：{q['example_answer']}")
                         ans = st.text_area(
                             "你的真实补充（留空即跳过）",
                             value=saved_gap_map.get(qid, ""),
                             height=78,
                             key=f"ans_{st.session_state['job_id']}_{qid}",
+                        )
+                        save_this = st.checkbox(
+                            f"同步沉淀进老卡片「{dest_short}」（带日期标记，后续可单条撤回）",
+                            value=False,
+                            key=f"save_q_{st.session_state['job_id']}_{qid}",
                         )
                         saved_gap_map[qid] = ans
                         answers_payload.append({
@@ -1443,13 +1453,9 @@ if st.session_state["view_mode"] == "agent":
                             "target_card_id": q["target_card_id"],
                             "question": q["question"],
                             "answer": ans,
+                            "save_to_vault": save_this,
                         })
                     st.session_state["gap_answers"] = saved_gap_map
-                    save_gap_to_vault = st.checkbox(
-                        "将补充内容原位沉淀回对应老卡片（自动去重、不新建零散文件；取消则仅用于本次简历）",
-                        value=True,
-                        key=f"save_gap_vault_{st.session_state['job_id']}",
-                    )
 
                 st.divider()
                 p_c1, p_c2, p_c3 = st.columns([1.45, 1.35, 1.5])
@@ -1492,7 +1498,6 @@ if st.session_state["view_mode"] == "agent":
                                 "selected_ids": list(st.session_state["selected_ids"]),
                                 "answers_payload": answers_payload,
                                 "gap_answers": dict(st.session_state.get("gap_answers") or {}),
-                                "save_gap_to_vault": save_gap_to_vault,
                                 "cards": cards,
                                 "vault_dir": vault_dir,
                                 "out_dir": out_dir,
@@ -1991,6 +1996,21 @@ elif st.session_state["view_mode"] == "vault":
                             f"已核实指标：{', '.join(m.get('verified_metrics', [])) or '暂无'}  ｜  "
                             f"已记跳过：{', '.join(m.get('not_for', [])) or '无'}"
                         )
+                        dated_supps = extract_dated_supplements(c["body"])
+                        if dated_supps:
+                            st.markdown("**已沉淀的带日期补充（点右侧 × 撤回，不影响原始底稿）**")
+                            for idx_s, ds_item in enumerate(dated_supps):
+                                sc1, sc2 = st.columns([4.4, 0.85])
+                                sc1.markdown(
+                                    f"<div style='padding-top:5px;font-size:13px;'><code>{ds_item['date']}</code> {ds_item['text']}</div>",
+                                    unsafe_allow_html=True,
+                                )
+                                if sc2.button("× 撤回", key=f"rb_{m['id']}_{idx_s}", width="stretch"):
+                                    rb_res = rollback_dated_supplement(c["file_path"], ds_item["raw_line"])
+                                    st.session_state.pop(f"body_{m['id']}", None)
+                                    extra = f"（已联动清理指标：{', '.join(rb_res['removed_metrics'])}）" if rb_res.get("removed_metrics") else ""
+                                    st.toast(f"已撤回 {ds_item['date']} 的补充{extra}")
+                                    st.rerun()
                         edited_body = st.text_area("原始事实与补充细节", value=c["body"], height=130, key=f"body_{m['id']}")
                         if st.button("保存卡片修改", key=f"save_{m['id']}"):
                             yaml_block = yaml.safe_dump(m, allow_unicode=True, sort_keys=False).strip()
