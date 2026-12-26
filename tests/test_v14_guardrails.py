@@ -309,6 +309,44 @@ def test_v142_relative_redirect_urls_filtered_and_unwrapped():
     print("PASS: V1.4.2 #3 relative redirect URLs filtered & wrapped URLs unwrapped")
 
 
+def test_v15_missing_selected_card_caught_and_repaired():
+    # 模拟模型选中了 TikTok Shop，却只在技能栏提了 Tabcut，正文静默漏写了整段 TikTok 经历
+    dropped_md = (
+        "## 个人简介\n\n具备内容运营与数据分析经验，能够从用户反馈中优化内容与产品体验。\n\n"
+        "## 项目与实践经历\n\n"
+        "**B 站个人内容运营** [溯源: exp_a_bilibili]\n\n"
+        "- 独立运营 B 站视频账号，单条原创视频获 62 万播放、4.8 万点赞。\n\n"
+        "## 技能\n\n- 剪映、Tabcut"
+    )
+    missing = tailor._find_missing_selected_cards(dropped_md, [SAMPLE_CARD_A, SAMPLE_CARD_B])
+    assert [c["meta"]["id"] for c in missing] == ["exp_b_tiktok"], missing
+
+    repaired_md = (
+        "## 个人简介\n\n具备内容运营与跨境电商实操经验，能够从用户与交易数据中优化方案。\n\n"
+        "## 项目与实践经历\n\n"
+        "**B 站个人内容运营** [溯源: exp_a_bilibili]\n\n"
+        "- 独立运营 B 站视频账号，单条原创视频获 62 万播放、4.8 万点赞。\n\n"
+        "**TikTok Shop 跨境电商运营** | 2025.03–2025.06 [溯源: exp_b_tiktok]\n\n"
+        "- 2 个月成交 58 单、GMV 达 2,100 美元，跟进 2 名合作达人。\n\n"
+        "## 技能\n\n- 剪映、Tabcut"
+    )
+    with patch("src.tailor.call_llm", return_value={
+        "text": repaired_md, "prompt_tokens": 120, "completion_tokens": 120, "total_tokens": 240,
+        "latency_sec": 1.1, "cost_usd": 0.0002, "provider": "deepseek", "model": "deepseek-chat", "fallback_used": False,
+    }):
+        out_body, out_guard, rstats = tailor._auto_repair_hard_hallucinations(
+            dropped_md,
+            tailor.verify_anti_hallucination(dropped_md, [SAMPLE_CARD_A, SAMPLE_CARD_B]),
+            [SAMPLE_CARD_A, SAMPLE_CARD_B],
+            required_selected_cards=[SAMPLE_CARD_A, SAMPLE_CARD_B],
+        )
+    assert len(rstats) == 1
+    assert out_guard["missing_selected_cards"] == []
+    assert out_guard["zero_hallucination_pass"] is True
+    assert "TikTok Shop" in out_body
+    print("PASS: V1.5 #1 silently dropped selected card caught & auto-repaired")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -326,4 +364,5 @@ if __name__ == "__main__":
     test_v142_mixed_right_and_wrong_source_tags_caught()
     test_v142_cohort_range_2025_to_2027_accepts_2026()
     test_v142_relative_redirect_urls_filtered_and_unwrapped()
-    print("\nALL 16 V1.4.2 REGRESSION TESTS PASSED!")
+    test_v15_missing_selected_card_caught_and_repaired()
+    print("\nALL 17 V1.5 REGRESSION TESTS PASSED!")

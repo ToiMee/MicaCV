@@ -1659,14 +1659,22 @@ if st.session_state["view_mode"] == "agent":
                         st.caption(f"温和提示：当前勾选 {len(new_selected)} 段经历，导出时请注意一页纸篇幅。")
 
                     st.markdown("<div style='height:4px;'></div>", unsafe_allow_html=True)
-                    _default_interests = st.session_state.get("user_interests") or user_profile.get("interests", "")
-                    user_interests_val = st.text_input(
-                        "兴趣爱好（选填，将写入简历底部「技能与兴趣」，留空则不展示）",
-                        value=_default_interests,
-                        placeholder="如：摄影与短视频创作、博物馆与历史人文、主机/移动端游戏体验",
-                        key=f"interests_input_{st.session_state['job_id']}",
+                    _include_interests = st.checkbox(
+                        "本次简历写入「兴趣爱好」（可选项，仅当爱好与目标岗位相关时勾选，避免无关爱好分散聚焦）",
+                        value=bool(st.session_state.get("user_interests")),
+                        key=f"include_interests_{st.session_state['job_id']}",
                     )
-                    st.session_state["user_interests"] = user_interests_val
+                    if _include_interests:
+                        _default_interests = st.session_state.get("user_interests") or user_profile.get("interests", "")
+                        user_interests_val = st.text_input(
+                            "兴趣爱好内容（可按本次岗位微调）",
+                            value=_default_interests,
+                            placeholder="如：摄影与短视频创作、博物馆与历史人文、主机/移动端游戏体验",
+                            key=f"interests_input_{st.session_state['job_id']}",
+                        )
+                        st.session_state["user_interests"] = user_interests_val
+                    else:
+                        st.session_state["user_interests"] = ""
 
                 with col_gap:
                     st.markdown("**2. 主动缺口采访**（可选：默认仅用于本次简历，勾选才带日期沉淀入库）")

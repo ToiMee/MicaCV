@@ -384,6 +384,44 @@ def verify_anti_hallucination(
     }
 
 
+def _find_missing_selected_cards(resume_body: str, selected_cards: list[dict]) -> list[dict]:
+    """
+    0 成本确定性「入选经历覆盖率」校验：
+    检查用户/选品器选中的每一段核心经历（实习/项目/实践）是否真的写进了简历经历正文（而非只在技能栏提一嘴或被模型静默漏写）！
+    """
+    # 剔除技能/语言/兴趣模块，只检查经历正文区（含标题行与要点）
+    exp_part = re.split(r"\n##\s*(?:技能|Skills|语言|兴趣)", resume_body, maxsplit=1, flags=re.IGNORECASE)[0]
+    exp_low = exp_part.lower()
+
+    missing: list[dict] = []
+    for c in selected_cards:
+        m = c["meta"]
+        cid = str(m.get("id", ""))
+        cat = str(m.get("category", ""))
+        if cat in ("education", "domain_profile", "interests") or cid.startswith("ephemeral_"):
+            continue
+        # 1) 命中显式溯源标签
+        if cid and cid.lower() in exp_low:
+            continue
+        # 2) 命中卡片核心标题前缀或机构核心词（去括号与标点）
+        title_raw = str(m.get("title", ""))
+        title_left = re.split(r"[|｜（(]", title_raw)[0].strip()
+        org_left = re.split(r"[|｜（(]", str(m.get("org", "")))[0].strip()
+        # 提取最具辨识度的英文品牌词（如 TikTok / MicaCV / Mica Space）或前 4-6 个中文字
+        anchors = []
+        if len(title_left) >= 3:
+            anchors.append(title_left.lower())
+            if len(title_left) >= 6:
+                anchors.append(title_left[:6].lower())
+        for brand in re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", title_raw):
+            anchors.append(brand.lower())
+        if len(org_left) >= 4 and org_left not in ("个人商业实践", "个人内容运营", "个人独立开源项目", "香港大学"):
+            anchors.append(org_left.lower())
+        if not any(a in exp_low for a in anchors):
+            missing.append(c)
+    return missing
+
+
 def _auto_repair_hard_hallucinations(
     resume_body: str,
     guardrail: dict,
@@ -392,38 +430,46 @@ def _auto_repair_hard_hallucinations(
     provider: str = "deepseek",
     all_vault_cards: list[dict] | None = None,
     max_rounds: int = 2,
+    required_selected_cards: list[dict] | None = None,
 ) -> tuple[str, dict, list[dict]]:
     """
-    硬幻觉自动回炉自愈闭环（Auto-Repair Loop）：
-    仅当确定性校验器检测到未授权数字 / 虚构硬技能 / 未授权到岗承诺时触发，
-    精准定向删改违规词并复检，目标将硬幻觉出口压至严格 0（不压制正常的表达润色）。
+    硬幻觉 + 入选经历漏写自动回炉自愈闭环（Auto-Repair Loop）：
+    1. 当确定性校验器检测到未授权数字 / 虚构硬技能 / 未授权承诺 / 跨卡片错位时定向删改；
+    2. 当模型静默漏写了已选中的核心经历卡片（如选中了 TikTok Shop 却没写进经历正文）时，定向补回并保持一页纸紧凑。
     """
     repair_stats: list[dict] = []
     cur_body = resume_body
     cur_guard = guardrail
+    req_cards = required_selected_cards or []
+    cur_missing = _find_missing_selected_cards(cur_body, req_cards) if req_cards else []
     truth_ledger = _format_cards_as_truth_ledger(source_cards)
     lang_note = "保持原中文结构与流畅度" if language.upper() == "ZH" else "Keep original English structure and crispness"
 
     for _ in range(max_rounds):
-        if cur_guard["zero_hallucination_pass"]:
+        if cur_guard["zero_hallucination_pass"] and not cur_missing:
             break
         issues = []
         if cur_guard.get("hallucinated_numbers"):
-            issues.append(f"- 事实库未出现的数字/指标：{', '.join(cur_guard['hallucinated_numbers'])}")
+            issues.append(f"- 事实库未出现或跨卡片错位的数字/指标：{', '.join(cur_guard['hallucinated_numbers'])}")
         if cur_guard.get("hallucinated_skills"):
             issues.append(f"- 事实库未出现的硬技能词：{', '.join(cur_guard['hallucinated_skills'])}")
         if cur_guard.get("hallucinated_claims"):
-            issues.append(f"- 未授权的到岗/现居/提前入职承诺：{', '.join(cur_guard['hallucinated_claims'])}")
+            issues.append(f"- 未授权的承诺/无依据声明/错贴溯源：{', '.join(cur_guard['hallucinated_claims'])}")
+        if cur_missing:
+            miss_names = [f"{c['meta'].get('title', '')} (`[溯源: {c['meta'].get('id', '')}]`)" for c in cur_missing]
+            issues.append(
+                f"- **静默漏写了以下已入选经历（必须补写入对应实习/项目经历模块，不能只在技能栏提及！）**：{'; '.join(miss_names)}"
+            )
         issue_block = "\n".join(issues)
 
-        repair_prompt = f"""你是 MicaCV 硬幻觉外科手术修复器。确定性校验器在下方【当前简历正文】中拦截到了以下【严禁出现的违规项】：
+        repair_prompt = f"""你是 MicaCV 事实门控与完整性外科修复器。确定性校验器在下方【当前简历正文】中拦截到了以下【必须修复项】：
 {issue_block}
 
-请执行**最小范围定向删除/替换**，将上述每一项违规内容从正文中彻底消除，且严格遵守：
-1. 仅移除或替换为下方【唯一事实库】中真实存在的数字与工具词；若原库没有对应数字/工具，直接删去该数字/技能词并用自然通顺的事实句衔接；
-2. 严禁引入任何新的未授权数字、硬技能词或到岗/现居/提前入职承诺；
-3. 保留原有模块顺序、标题日期格式、`[溯源: ...]` 标签与流畅度，不要无故缩水或改写无关段落；{lang_note}；
-4. 只输出修复后的纯净 Markdown 简历正文（不要输出解释文字或顾问批注区）。
+请执行**精准定向修复**，彻底消除上述问题并严格遵守：
+1. 对于违规数字/虚构硬技能/未授权声明：仅保留或替换为下方【唯一事实库】中对应卡片的真实内容，无则删除；
+2. 对于静默漏写的已入选经历：按【唯一事实库】该卡片的真实事实，用 1–2 条高密度 Bullet 补写入对应经历模块（并带上正确的 `[溯源: ...]`），同时适度精简次要经历字数以维持整体 1 页 A4 紧凑度；
+3. 严禁引入任何新的未授权数字、硬技能词或到岗/现居承诺；
+4. 保留原有黄金模块顺序与标题日期格式，{lang_note}；只输出修复后的纯净 Markdown 简历正文（不要输出顾问批注区）。
 
 【唯一事实库】
 {truth_ledger}
@@ -433,7 +479,7 @@ def _auto_repair_hard_hallucinations(
 """
         r = call_llm(
             prompt=repair_prompt,
-            system_prompt="你是精准的硬幻觉修复器，只定向消除违禁数字、虚构硬技能和未授权承诺，绝不引入新违规。",
+            system_prompt="你是精准的简历门控与完整性修复器，定向消除硬幻觉并补齐漏写的已入选经历，绝不引入新违规。",
             provider=provider,
             temperature=0.0,
         )
@@ -444,12 +490,18 @@ def _auto_repair_hard_hallucinations(
         if len(cand_body) < min_acceptable_len:
             continue
         cand_guard = verify_anti_hallucination(cand_body, source_cards, all_vault_cards=all_vault_cards)
-        if not cand_guard.get("empty_or_truncated") and cand_guard["hallucination_count"] <= cur_guard["hallucination_count"]:
+        cand_missing = _find_missing_selected_cards(cand_body, req_cards) if req_cards else []
+        cur_score = cur_guard["hallucination_count"] * 10 + len(cur_missing)
+        cand_score = cand_guard["hallucination_count"] * 10 + len(cand_missing)
+        if not cand_guard.get("empty_or_truncated") and cand_score <= cur_score:
             cur_body = cand_body
             cur_guard = cand_guard
-        if cur_guard["zero_hallucination_pass"]:
+            cur_missing = cand_missing
+        if cur_guard["zero_hallucination_pass"] and not cur_missing:
             break
 
+    cur_guard = dict(cur_guard)
+    cur_guard["missing_selected_cards"] = [c["meta"].get("id", "") for c in cur_missing]
     return cur_body, cur_guard, repair_stats
 
 
@@ -579,8 +631,9 @@ def tailor_resume_md(
     stats = {k: v for k, v in res.items() if k != "text"}
     body_md, notes_md = _split_resume_and_advisor_notes(res["text"])
     guardrail = verify_anti_hallucination(body_md, all_source_cards, all_vault_cards=eff_vault_cards)
+    missing_selected = _find_missing_selected_cards(body_md, selected_cards)
     repair_stats: list[dict] = []
-    if not guardrail["zero_hallucination_pass"]:
+    if (not guardrail["zero_hallucination_pass"]) or missing_selected:
         body_md, guardrail, repair_stats = _auto_repair_hard_hallucinations(
             body_md,
             guardrail,
@@ -589,7 +642,11 @@ def tailor_resume_md(
             provider=provider,
             all_vault_cards=eff_vault_cards,
             max_rounds=2,
+            required_selected_cards=selected_cards,
         )
+    else:
+        guardrail = dict(guardrail)
+        guardrail["missing_selected_cards"] = []
     full_md = f"{body_md.strip()}\n\n{notes_md}".strip() if notes_md else body_md.strip()
     stats = _merge_llm_stats(stats, repair_stats)
 
