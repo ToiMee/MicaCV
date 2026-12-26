@@ -387,10 +387,18 @@ def verify_anti_hallucination(
 def _find_missing_selected_cards(resume_body: str, selected_cards: list[dict]) -> list[dict]:
     """
     0 成本确定性「入选经历覆盖率」校验：
-    检查用户/选品器选中的每一段核心经历（实习/项目/实践）是否真的写进了简历经历正文（而非只在技能栏提一嘴或被模型静默漏写）！
+    仅扫描「实习 / 项目 / 实践经历」正文区（严格剔除「个人简介」「教育背景」「技能」模块！），
+    确保每一段入选经历都真正作为独立经历条目写入正文，而非只在个人简介或技能栏顺嘴提一词就被静默丢弃！
     """
-    # 剔除技能/语言/兴趣模块，只检查经历正文区（含标题行与要点）
-    exp_part = re.split(r"\n##\s*(?:技能|Skills|语言|兴趣)", resume_body, maxsplit=1, flags=re.IGNORECASE)[0]
+    # 1) 截断到技能/语言/兴趣模块之前
+    before_skills = re.split(r"\n##\s*(?:技能|Skills|语言|兴趣)", resume_body, maxsplit=1, flags=re.IGNORECASE)[0]
+    # 2) 仅取经历模块（从第一个实习/项目/实践/Experience/Projects 二级标题开始）
+    exp_start = re.search(
+        r"(?:^|\n)##\s*(?:实习|项目|实践|工作|Experience|Internship|Projects)",
+        before_skills,
+        flags=re.IGNORECASE,
+    )
+    exp_part = before_skills[exp_start.start():] if exp_start else before_skills
     exp_low = exp_part.lower()
 
     missing: list[dict] = []

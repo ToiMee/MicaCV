@@ -321,6 +321,19 @@ def test_v15_missing_selected_card_caught_and_repaired():
     missing = tailor._find_missing_selected_cards(dropped_md, [SAMPLE_CARD_A, SAMPLE_CARD_B])
     assert [c["meta"]["id"] for c in missing] == ["exp_b_tiktok"], missing
 
+    # 模拟模型只在「个人简介」顺嘴提了一句 TikTok Shop，却在「项目与实践经历」里漏写了整段 TikTok 经历
+    profile_only_md = (
+        "## 个人简介\n\n具备内容运营与 TikTok Shop 跨境电商实操经验，熟悉数据分析与运营迭代。\n\n"
+        "## 项目与实践经历\n\n"
+        "**B 站个人内容运营** [溯源: exp_a_bilibili]\n\n"
+        "- 独立运营 B 站视频账号，单条原创视频获 62 万播放、4.8 万点赞。\n\n"
+        "## 技能\n\n- 剪映、Tabcut"
+    )
+    missing_from_exp = tailor._find_missing_selected_cards(profile_only_md, [SAMPLE_CARD_A, SAMPLE_CARD_B])
+    assert [c["meta"]["id"] for c in missing_from_exp] == ["exp_b_tiktok"], (
+        f"Mentioning TikTok only in Profile must still flag missing experience entry: {missing_from_exp}"
+    )
+
     repaired_md = (
         "## 个人简介\n\n具备内容运营与跨境电商实操经验，能够从用户与交易数据中优化方案。\n\n"
         "## 项目与实践经历\n\n"
