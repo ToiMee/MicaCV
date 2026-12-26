@@ -112,7 +112,7 @@ def score_and_tier_experiences(
 3. **正式实习单独看重职场迁移能力**：对于 `category == "internship"` 的正式实习经历，即使行业不完全垂直，也应客观评估其可迁移能力（如执行靠谱度、跨团队沟通、活动落地、结构化数据/文档整理），并在 `suggested_order_reason` 中点明可向目标岗迁移的能力点。
 4. **商业/管培/运营/市场/产品岗优先「真实业务与市场闭环」**：若目标 JD 属于管培生、商业分析、运营、市场或产品方向，当候选人同时拥有「具备真实成交/用户增长/独立交付的产品或商业实践（如跨境电商店铺、自媒体账号增长、开源产品）」与「纯学术/纯科研课程实验」时，应优先把具备真实市场与用户反馈闭环的实践排在纯科研课程实验之前！
 5. **尊重 `is_core: true` 标记**：用户标为 `is_core: true` 的核心经历，在相关性合理的前提下应优先给高权重并解释如何排在前面。
-6. **每条经历给出「必写核心证据」**：从该卡片真实事实中提炼 1 句最能证明其匹配目标 JD 要求的硬核证据（绝不编造卡片里没有的数字或事实），供后续写简历时强制落地。
+6. **每条经历给出「必写核心证据」与「1–2 个必保事实锚点」**：从该卡片真实事实中提炼 1 句最能回答“为什么招你做本岗”的硬核证据（`must_include_evidence`），再从中抽出 1–2 个卡片原文中真实存在的具体锚点词/数字（`must_include_anchors`，如 `["25.1 万", "579"]`、`["6 个佛龛"]`、`["58 单", "2,100"]`；**仅锁定对本 JD 真正关键的证据，不相关数字不锁，skip 或低相关卡留空 `[]`**）。
 
 请只输出合法 JSON 对象（不要输出多余解释）：
 {{
@@ -129,6 +129,7 @@ def score_and_tier_experiences(
       "action_match_score": 0到10的整数,
       "matched_requirements": ["该经历能直接证明的 JD 核心能力要求（从上面列表选取）"],
       "must_include_evidence": "1句来自该卡片真实事实的必写硬核证据（若 skip 可留空）",
+      "must_include_anchors": ["仅1-2个来自卡片原文、本岗绝不可删的关键数字或核心事实锚点，如 25.1万 / 58单 / 6个佛龛；若非本岗关键可留空数组"],
       "suggested_order_reason": "简明1句话理由（写清证明了哪项JD能力；若borderline/skip写为何不建议优先放）"
     }}
   ]
@@ -192,6 +193,7 @@ def score_and_tier_experiences(
         act_score = float(ev.get("action_match_score", 5))
         matched_reqs = [str(r).strip() for r in (ev.get("matched_requirements") or []) if str(r).strip()]
         must_ev = str(ev.get("must_include_evidence") or "").strip()
+        must_anchors = [str(a).strip() for a in (ev.get("must_include_anchors") or []) if str(a).strip()][:2]
         is_core = bool(m.get("is_core", False))
 
         # 1. 命中历史 not_for 偏好 -> 降级为 skip 并明示原因
@@ -214,6 +216,7 @@ def score_and_tier_experiences(
             "effective_score": effective_score,
             "matched_requirements": matched_reqs,
             "must_include_evidence": must_ev,
+            "must_include_anchors": must_anchors,
             "reason": reason,
             "file_path": c["file_path"],
             "meta": m,
@@ -308,6 +311,7 @@ def score_and_tier_experiences(
             "depth_budget": item["depth_budget"],
             "matched_requirements": item["matched_requirements"],
             "must_include_evidence": item["must_include_evidence"],
+            "must_include_anchors": item.get("must_include_anchors") or [],
             "reason": item["reason"],
         }
         for item in selected_ranked

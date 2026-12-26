@@ -24,16 +24,54 @@ METRIC_EXTRACT_RE = re.compile(
 )
 
 
+_EN_NUM_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+}
+
+_EN_MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+
+def _parse_date_tuple(text: str) -> tuple[int, int, int] | None:
+    """解析常见中英文日期（如 2027年1月3日 / 2027.01.03 / 2026-12-29 / 4 January 2027 / Jan 3, 2027）。"""
+    m = re.search(r"(20\d{2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})日?", text)
+    if m:
+        return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    m_en1 = re.search(
+        r"\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(20\d{2})\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_en1:
+        return int(m_en1.group(3)), _EN_MONTH_MAP[m_en1.group(2).lower()], int(m_en1.group(1))
+    m_en2 = re.search(
+        r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_en2:
+        return int(m_en2.group(3)), _EN_MONTH_MAP[m_en2.group(1).lower()], int(m_en2.group(2))
+    return None
+
+
 def check_jd_eligibility(
     jd_text: str,
     education_cards: list[dict],
     user_profile: dict | None = None,
+    all_cards: list[dict] | None = None,
 ) -> list[dict]:
     """
-    0 成本确定性岗位硬门槛预检（在花钱生成简历前提前提示，不阻塞用户最终决定）：
-    1. 毕业届别（如 JD 要求 2027 届在读 / 2026 届应届 vs 候选人教育卡片毕业年份）；
-    2. 最低学历门槛（如 JD 要求博士 / 硕士及以上 vs 候选人最高学历）；
-    3. 最短实习时长（如 JD 要求连续实习 6 个月以上 vs 个人资料可实习时长）。
+    0 成本确定性岗位硬门槛预检（V2.1 全面泛化，不阻塞用户最终决定）：
+    1. 毕业届别（支持区间、日期范围毕业要求、显式排除届别如“2027届不接受”，并跳过软偏好）；
+    2. 学历与年级门槛（博士/硕士硬门槛 + “只招本科/大二在读、研究生不接受”等反向排除）；
+    3. 最晚到岗日期（对比 JD 硬性最晚到岗日 vs 个人资料可到岗日）；
+    4. 最短实习时长（支持中英文数字与英文数词如 nine consecutive months / 9-month）；
+    5. 硬性语言门槛（如繁体/简体/英文要求“必须流利粤语”，严格排除“粤语优先/非硬性/optional”）。
     """
     warnings: list[dict] = []
     jd = jd_text or ""
@@ -41,22 +79,49 @@ def check_jd_eligibility(
         f"{c['meta'].get('title', '')} {c['meta'].get('period', '')} {c.get('body', '')}"
         for c in (education_cards or [])
     )
+    prof = user_profile or {}
 
-    # 1. 毕业届别核验（精准区分硬门槛 vs “优先/毕业年份不限”等软偏好，并支持“2025届–2027届”年份区间展开！）
+    # 1. 毕业届别核验（精准区分硬门槛、显式排除届别、年份区间与“优先/不限”软偏好）
     no_cohort_limit = bool(re.search(r"毕业年份不限|届别不限|不限届别|毕业时间不限|年级不限", jd))
     jd_hard_cohorts: set[int] = set()
+    jd_excluded_cohorts: set[int] = set()
     if not no_cohort_limit:
-        # 先展开届别区间（如 "2025届–2027届" / "2025-2027届" -> {2025, 2026, 2027}）
+        # 1a. 先提取显式排除届别（如 "2027届不接受" / "不接受2027届" / "不含2027届"）
+        excluded_spans: list[tuple[int, int]] = []
+        for em in re.finditer(
+            r"(202[4-9])\s*届?\s*(?:均)?(?:不接受|不可|除外|不予考虑)|(?:不接受|不含|排除)\s*(202[4-9])\s*届?",
+            jd,
+        ):
+            excluded_spans.append((em.start(), em.end()))
+            yr = int(em.group(1) or em.group(2))
+            jd_excluded_cohorts.add(yr)
+
+        # 1b. 展开届别区间（如 "2025届–2027届" / "2026至2028届" -> {2026, 2027, 2028}）
         range_spans: list[tuple[int, int]] = []
         for rm in re.finditer(r"(202[4-9])\s*届?\s*[-–—至到~]\s*(202[4-9])\s*届?", jd):
+            if any(es <= rm.start() < ee for es, ee in excluded_spans):
+                continue
             y1, y2 = int(rm.group(1)), int(rm.group(2))
             range_spans.append((rm.start(), rm.end()))
-            tail = jd[rm.end(): rm.end() + 10]
+            tail = jd[rm.end(): rm.end() + 12]
             if re.search(r"^(?:[\u4e00-\u9fa5]{0,4})?(?:优先|加分|更佳)", tail):
                 continue
             for yr in range(min(y1, y2), max(y1, y2) + 1):
                 jd_hard_cohorts.add(yr)
 
+        # 1c. 识别完整毕业日期窗（如 "仅接受2028年1月1日至12月31日毕业" / "2028年1月至12月毕业"）
+        for dm in re.finditer(
+            r"(?:仅接受|仅限|限|要求)?\s*(202[5-9])\s*年\d{1,2}月[^，。；\n]{0,16}毕业",
+            jd,
+        ):
+            if any(es <= dm.start() < ee for es, ee in excluded_spans):
+                continue
+            tail = jd[dm.end(): dm.end() + 12]
+            if re.search(r"^(?:[\u4e00-\u9fa5]{0,4})?(?:优先|加分|更佳)", tail):
+                continue
+            jd_hard_cohorts.add(int(dm.group(1)))
+
+        # 1d. 单个届别要求（跳过已被区间或排除短语覆盖的匹配）
         for m in re.finditer(
             r"(202[5-9])\s*(?:届|年(?:全日制)?(?:应届|毕业))|(?:class\s+of\s+)(202[5-9])|(?<!\d)(2[5-9])\s*届",
             jd,
@@ -64,18 +129,18 @@ def check_jd_eligibility(
         ):
             if any(rs <= m.start() < re_ for rs, re_ in range_spans):
                 continue
+            if any(es <= m.start() < ee for es, ee in excluded_spans):
+                continue
             raw_y = m.group(1) or m.group(2) or m.group(3)
             yr = int(raw_y) if len(raw_y) == 4 else 2000 + int(raw_y)
             tail = jd[m.end(): m.end() + 10]
-            # 若紧跟“优先 / 加分 / 佳”，属于软加分项而非硬门槛，不发硬拦截预警
-            if re.search(r"^(?:[\u4e00-\u9fa5]{0,4})?(?:优先|加分|更佳)", tail):
+            if re.search(r"^(?:[\u4e00-\u9fa5]{0,4})?(?:优先|加分|更佳|不接受|除外|不可)", tail):
                 continue
             jd_hard_cohorts.add(yr)
 
     cand_grad_years: list[int] = []
     for c in (education_cards or []):
         period_str = str(c["meta"].get("period", "")) + " " + str(c.get("body", ""))
-        # 取每段学历起止时间的结束年份（如 2026.09–2027.12 -> 2027，或 2025.09–2026.11 -> 2026）
         range_matches = re.findall(r"(20\d{2})(?:\.\d{1,2})?\s*[-–—至到]\s*(20\d{2})(?:\.\d{1,2})?", period_str)
         if range_matches:
             cand_grad_years.append(max(int(end_y) for _, end_y in range_matches))
@@ -84,22 +149,42 @@ def check_jd_eligibility(
             if yrs:
                 cand_grad_years.append(max(yrs))
 
-    if jd_hard_cohorts and cand_grad_years:
+    if cand_grad_years:
         highest_grad = max(cand_grad_years)
-        # 若 JD 明确限定届别且候选人最高学历毕业年份不在要求集合内，提前预警
-        if highest_grad not in jd_hard_cohorts:
-            req_str = " / ".join(f"{y}届" for y in sorted(jd_hard_cohorts))
+        cohort_mismatch = (highest_grad in jd_excluded_cohorts) or (
+            bool(jd_hard_cohorts) and highest_grad not in jd_hard_cohorts
+        )
+        if cohort_mismatch:
+            req_str = " / ".join(f"{y}届" for y in sorted(jd_hard_cohorts)) if jd_hard_cohorts else "已排除当前届别"
             all_str = "、".join(f"{y}" for y in sorted(set(cand_grad_years)))
             warnings.append({
                 "type": "graduation_cohort",
                 "severity": "high",
-                "title": "毕业届别可能不匹配",
-                "detail": f"JD 提及届别要求为【{req_str}】，而你事实库中最高学历预计毕业年份为 **{highest_grad}**（全部学历结束年份：{all_str}）。建议先核实是否接受当前届别，再决定是否花钱生成简历。",
+                "title": "毕业届别不匹配",
+                "detail": f"JD 届别限制为【{req_str}】（明确排除：{sorted(jd_excluded_cohorts) or '无'}），而你事实库中最高学历预计毕业年份为 **{highest_grad}**（全部学历结束年份：{all_str}）。",
             })
 
-    # 2. 学历门槛核验（排除“本科或博士在读均可 / 硕博优先 / 本硕博”等可选或优先表述）
+    # 2. 学历与年级门槛核验（含“博士/硕士要求”及“仅限本科/大二在读、研究生不接受”反向排除）
     has_phd = bool(re.search(r"博士|Ph\.?D|Doctor", edu_text, re.IGNORECASE))
     has_master = has_phd or bool(re.search(r"硕士|研究生|MSc|M\.S\.|Master|MBA|MPhil", edu_text, re.IGNORECASE))
+
+    undergrad_only = bool(
+        re.search(
+            r"(?:只招|仅招|仅限|限定)[^，。；\n]{0,12}本科(?:[一二三四]年级|大[一二三四])?在读|"
+            r"(?:研究生|硕士)(?:均|一律)?(?:不接受|不可|除外|不予考虑)|"
+            r"\bundergraduates?\s+only\b",
+            jd,
+            re.IGNORECASE,
+        )
+    )
+    if undergrad_only and has_master:
+        warnings.append({
+            "type": "degree",
+            "severity": "high",
+            "title": "学历/年级不匹配（仅限本科在读）",
+            "detail": "JD 明确限定仅招本科特定年级在读或不接受研究生，而你的教育经历为硕士在读，建议先核实资格再投递。",
+        })
+
     phd_required = False
     for pm in re.finditer(r"(?:博士(?:学历|研究生|在读|及以上)|Ph\.?D\s+required)", jd, re.IGNORECASE):
         ctx_before = jd[max(0, pm.start() - 8): pm.start()]
@@ -135,20 +220,93 @@ def check_jd_eligibility(
             "detail": "JD 要求硕士及以上学历，事实库中暂未检测到硕士教育经历。",
         })
 
-    # 3. 实习时长硬门槛核验（若个人资料填了可实习时长）
-    prof = user_profile or {}
+    # 3. 最晚到岗日期硬门槛核验（如 "必须不晚于2026年12月29日到岗" vs 个人资料 "2027年1月3日起"）
+    cand_avail_date = _parse_date_tuple(str(prof.get("available_from") or ""))
+    if cand_avail_date:
+        for sm in re.finditer(
+            r"(?:不晚于|最晚|截止|须在|需在|必须于|must\s+start\s+by|no\s+later\s+than)\s*([^，。；\n]{4,28})",
+            jd,
+            re.IGNORECASE,
+        ):
+            seg = sm.group(0)
+            if re.search(r"后到岗|起可到岗|起到岗|after|from\s+", seg, re.IGNORECASE):
+                continue
+            jd_deadline = _parse_date_tuple(seg)
+            if jd_deadline and jd_deadline < cand_avail_date:
+                warnings.append({
+                    "type": "start_date",
+                    "severity": "high",
+                    "title": "最晚到岗时间早于你的可到岗日",
+                    "detail": f"JD 要求不晚于 {jd_deadline[0]}.{jd_deadline[1]:02d}.{jd_deadline[2]:02d} 到岗，而你的个人资料可到岗时间为 {cand_avail_date[0]}.{cand_avail_date[1]:02d}.{cand_avail_date[2]:02d}。",
+                })
+                break
+
+    # 4. 实习时长硬门槛核验（支持中文与英文数字/英文数词如 nine consecutive months / 9-month）
     dur_str = str(prof.get("duration") or "")
-    jd_min_months_m = re.search(r"(?:至少|不少于|连续实习|实习满)\s*(\d+)\s*个月", jd)
-    if jd_min_months_m and dur_str:
-        req_m = int(jd_min_months_m.group(1))
+    req_months_list: list[int] = []
+    for zm in re.finditer(r"(?:至少|不少于|连续实习|实习满|连续|需满)\s*(\d+)\s*个月", jd):
+        req_months_list.append(int(zm.group(1)))
+    for em in re.finditer(
+        r"(?:commit\s+to|minimum(?:\s+of)?|at\s+least|full-time)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*(?:-|\s+)(?:consecutive\s+)?months?\b|\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)-month\s+(?:placement|internship)\b",
+        jd,
+        re.IGNORECASE,
+    ):
+        raw_tok = (em.group(1) or em.group(2) or "").lower()
+        val = int(raw_tok) if raw_tok.isdigit() else _EN_NUM_WORDS.get(raw_tok, 0)
+        if val > 0:
+            req_months_list.append(val)
+
+    if req_months_list and dur_str:
+        req_m = max(req_months_list)
         cand_ms = [int(x) for x in re.findall(r"\d+", dur_str)]
         if cand_ms and max(cand_ms) < req_m:
             warnings.append({
                 "type": "duration",
-                "severity": "medium",
-                "title": "可实习时长低于 JD 要求",
-                "detail": f"JD 要求至少实习 {req_m} 个月，你的个人资料当前填写为「{dur_str}」，请核实能否满足出勤时长。",
+                "severity": "high",
+                "title": "可实习时长低于 JD 硬性要求",
+                "detail": f"JD 要求至少连续实习 {req_m} 个月，你的个人资料当前填写为「{dur_str}」，请核实能否满足出勤时长。",
             })
+
+    # 5. 硬性语言门槛核验（繁/简/英硬性粤语等小语种要求，严格排除“优先/加分/非硬性/optional/not required”）
+    cand_lang_corpus = "\n".join(
+        [edu_text, str(prof.get("languages") or ""), str(prof.get("interests") or "")]
+        + [str(c.get("body", "")) for c in (all_cards or [])]
+    )
+    lang_checks = [
+        ("粤语", r"(?:粤语|粵語|广东话|廣東話|Cantonese)"),
+        ("日语", r"(?:日语|日語|Japanese|JLPT\s*N[12])"),
+        ("韩语", r"(?:韩语|韓語|Korean|TOPIK)"),
+    ]
+    soft_lang_re = re.compile(
+        r"优先|優先|加分|更佳|非硬性|非必需|不要求|无需|無需|optional|advantage|preferred|not\s+(?:required|essential)|no\s+\w+\s+prerequisite|plus|bonus",
+        re.IGNORECASE,
+    )
+    hard_lang_trigger_re = re.compile(
+        r"必须|必須|要求|需|須|不能替代|不可替代|限|fluent\s+\w+\s+required|must\s+(?:speak|be\s+fluent)",
+        re.IGNORECASE,
+    )
+    for lang_label, lang_pat in lang_checks:
+        clauses = re.split(r"[。；;\n]", jd)
+        hard_required = False
+        for clause in clauses:
+            if not re.search(lang_pat, clause, re.IGNORECASE):
+                continue
+            if soft_lang_re.search(clause):
+                continue
+            if hard_lang_trigger_re.search(clause):
+                hard_required = True
+                break
+        if hard_required:
+            # 若候选人语料明确写“不会XX”或完全未提及掌握该语言，触发预警
+            explicit_no = bool(re.search(rf"(?:不会|不會|不懂|无|無).{{0,4}}{lang_pat}", cand_lang_corpus, re.IGNORECASE))
+            has_lang = (not explicit_no) and bool(re.search(lang_pat, cand_lang_corpus, re.IGNORECASE))
+            if not has_lang:
+                warnings.append({
+                    "type": "language",
+                    "severity": "high",
+                    "title": f"硬性语言门槛预警（要求{lang_label}）",
+                    "detail": f"JD 明确要求具备硬性{lang_label}能力，但你的个人资料与事实库中未检测到{lang_label}掌握记录，建议先核实是否硬性要求。",
+                })
 
     return warnings
 

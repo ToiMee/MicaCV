@@ -115,7 +115,7 @@ def build_rubric_guidance(
     domain_focus: str = "",
     has_direct_internship: bool = False,
     language: str = "ZH",
-    include_exemplars: bool = True,
+    include_exemplars: bool = False,
 ) -> str:
     """组合「轴 1：职能骨架」×「轴 2：自定义垂直行业语境」+ V2.0 分岗位脱敏微案例对照库。"""
     rubric = ROLE_RUBRICS.get(role_key, ROLE_RUBRICS["general"])

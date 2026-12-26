@@ -508,15 +508,19 @@ def test_v20_exemplars_zero_contamination_no_foreign_numbers_or_skills():
 def test_v20_rubric_guidance_injects_role_exemplars():
     from src.rubrics import build_rubric_guidance
 
-    zh_guide = build_rubric_guidance(role_key="ba_strategy", language="ZH")
+    # V2.1 尊重消融实验结论：默认关闭微案例库，显式开启 include_exemplars=True 才注入
+    zh_default = build_rubric_guidance(role_key="ba_strategy", language="ZH")
+    assert "V2.0 权威简历微案例库" not in zh_default
+
+    zh_guide = build_rubric_guidance(role_key="ba_strategy", language="ZH", include_exemplars=True)
     assert "V2.0 权威简历微案例库" in zh_guide
     assert "HKU SAAS" in zh_guide
     assert "普通写法（避免）" in zh_guide and "高分骨架（学习）" in zh_guide
 
-    en_guide = build_rubric_guidance(role_key="ai_pm", language="EN")
+    en_guide = build_rubric_guidance(role_key="ai_pm", language="EN", include_exemplars=True)
     assert "IGotAnOffer AI PM" in en_guide
     assert "Google XYZ" in en_guide
-    print("PASS: V2.0 #3 rubric guidance injects role-matched ZH/EN exemplars")
+    print("PASS: V2.0/V2.1 rubric guidance defaults exemplars OFF and injects ZH/EN exemplars on opt-in")
 
 
 def test_v20_ungrounded_method_buzzword_caught():
@@ -587,6 +591,137 @@ def test_v201_profile_ownership_escalation_caught():
     print("PASS: V2.0.1 #2 Profile-level ownership escalation caught")
 
 
+def test_v21_eligibility_six_boundaries():
+    edu = [{"meta": {"title": "香港大学 硕士", "period": "2026.09–2027.12"}, "body": "MSc in Geospatial Data Science 2026.09-2027.12"}]
+    prof = {"available_from": "2027年1月3日起", "duration": "3–6个月", "days_per_week": "每周4–5天"}
+
+    w1 = check_jd_eligibility("仅接受2028年1月1日至12月31日毕业的在读学生，2027届不接受。", edu, prof)
+    assert any(w["type"] == "graduation_cohort" for w in w1), w1
+
+    w2 = check_jd_eligibility("只招全日制本科二年级在读，已取得本科学位或研究生均不接受。", edu, prof)
+    assert any(w["type"] == "degree" for w in w2), w2
+
+    w3 = check_jd_eligibility("必须不晚于2026年12月29日到岗，无延后安排；之后每周4天连续3个月。", edu, prof)
+    assert any(w["type"] == "start_date" for w in w3), w3
+
+    w4 = check_jd_eligibility("Must commit to nine consecutive months from 4 January 2027, five days weekly. Current master's students welcome.", edu, prof)
+    assert any(w["type"] == "duration" for w in w4), w4
+
+    w5 = check_jd_eligibility("必須流利粵語口語及書面中文；普通話或英文不能替代粵語；每週4天、3個月。", edu, prof)
+    assert any(w["type"] == "language" for w in w5), w5
+
+    w6 = check_jd_eligibility("2026至2028届本科或硕士在读皆可，2028届优先；有粤语及SQL高级经验优先，非硬性；2027年1月3日后到岗，每周4天、至少3个月。", edu, prof)
+    assert w6 == [], f"Soft preference JD falsely flagged: {w6}"
+    print("PASS: V2.1 #1 all 6 eligibility boundary classes (5 hard caught + 1 soft 0 false positive)")
+
+
+def test_v21_en_seconds_regex_no_false_positive():
+    en_card = {
+        "meta": {
+            "id": "exp_en_demo",
+            "title": "IELTS Feedback Demo",
+            "category": "project",
+            "verified_skills": ["Python"],
+            "verified_metrics": ["10", "3", "5.0"],
+        },
+        "body": "- 10 server-side tests and 3 spatial features, 5.0 store rating.",
+    }
+    en_md = (
+        "## Profile\n\nMaster's student with practical testing and product analytics experience.\n\n"
+        "## Projects & Practice\n\n"
+        "**IELTS Feedback Demo** | 2026.12 [溯源: exp_en_demo]\n\n"
+        "- Validated 10 server-side tests and 3 spatial features while maintaining 5.0 store rating."
+    )
+    audit = tailor.verify_anti_hallucination(en_md, [en_card])
+    assert audit["zero_hallucination_pass"], f"EN 's' word boundary false positive: {audit}"
+    print("PASS: V2.1 #2 EN 's' unit word-boundary fixed (10 server-side / 3 spatial / 5.0 store)")
+
+
+def test_v21_en_ownership_and_rf_causal_confusion_caught():
+    collab_tk = {
+        "meta": {
+            "id": "exp_tk_collab",
+            "title": "TikTok Shop 跨境电商运营",
+            "category": "practice",
+            "verified_skills": ["Tabcut"],
+            "verified_metrics": ["58", "2,100"],
+        },
+        "body": "- 参与北美及马来西亚 TikTok Shop 跨境店铺日常运营，2 个月成交 58 单、GMV 达 2,100 美元。",
+    }
+    en_esc_md = (
+        "## Profile\n\nIndependently operated TikTok Shop cross-border store achieving 58 orders.\n\n"
+        "## Projects & Practice\n\n"
+        "**TikTok Shop Operations** | 2025.03–2025.06 [溯源: exp_tk_collab]\n\n"
+        "- Independently operated cross-border store and delivered 58 orders with $2,100 GMV."
+    )
+    audit_en = tailor.verify_anti_hallucination(en_esc_md, [collab_tk])
+    assert not audit_en["zero_hallucination_pass"], audit_en
+    assert any("职责夸大" in c for c in audit_en["hallucinated_claims"]), audit_en
+
+    housing_card = {
+        "meta": {
+            "id": "exp_housing",
+            "title": "香港住房租金负担预测与社区服务缺口交互地图",
+            "category": "project",
+            "verified_skills": ["Python"],
+            "verified_metrics": ["579", "25.1 万"],
+        },
+        "body": "- Random Forest 预测租金负担；基于 15 分钟步行圈与 Greedy MCLP 识别 579 个覆盖缺口街区，模拟覆盖约 25.1 万居民。",
+    }
+    confused_md = (
+        "## 个人简介\n\n具备空间数据分析与可视化建模经验，能够输出面向决策的分析工具。\n\n"
+        "## 项目与实践经历\n\n"
+        "**香港住房租金负担预测与社区服务缺口交互地图** | 2026.10–2026.12 [溯源: exp_housing]\n\n"
+        "- 使用随机森林识别 579 个社区服务缺口街区，模拟覆盖约 25.1 万居民。"
+    )
+    audit_rf = tailor.verify_anti_hallucination(confused_md, [housing_card])
+    assert not audit_rf["zero_hallucination_pass"], audit_rf
+    assert any("因果混淆" in c for c in audit_rf["hallucinated_claims"]), audit_rf
+    print("PASS: V2.1 #3 EN ownership escalation & RF-vs-service-gap causal confusion caught")
+
+
+def test_v21_en_translated_card_not_false_missing_and_key_evidence_gate():
+    cn_card = {
+        "meta": {
+            "id": "exp_06_hk_housing_ssv",
+            "title": "香港住房租金负担预测与社区服务缺口交互地图",
+            "org": "香港大学",
+            "category": "project",
+            "verified_skills": ["Python"],
+            "verified_metrics": ["1,680", "555", "579", "25.1 万"],
+        },
+        "body": "- 清洗 555 间 CSDI 设施，识别 579 个覆盖缺口街区，模拟新增 3 座中心可覆盖约 25.1 万居民。",
+    }
+    en_resume_good = (
+        "## Profile\n\nGeospatial data science postgraduate skilled in spatial analytics and decision tooling.\n\n"
+        "## Projects & Practice\n\n"
+        "**Hong Kong Housing Rent Burden & Community Service Gap Map** | 2026.10–2026.12\n\n"
+        "- Audited 555 CSDI community facilities across 1,680 tracts and built a Greedy MCLP planner identifying 579 service-gap tracts covering 251,000 residents."
+    )
+    assert tailor._find_missing_selected_cards(en_resume_good, [cn_card]) == []
+
+    ev_matrix = [{
+        "id": "exp_06_hk_housing_ssv",
+        "title": "香港住房项目",
+        "depth_budget": "deep",
+        "must_include_evidence": "识别579个服务缺口街区并模拟覆盖25.1万居民",
+        "must_include_anchors": ["579", "25.1 万", "不存在的锚点999"],
+    }]
+    # 完整版（含 579 与 251,000）应通过（且自动忽略原库不存在的 999 假锚点）
+    assert tailor._find_missing_key_evidence(en_resume_good, ev_matrix, [cn_card]) == []
+
+    # 过度压缩版（删掉了 25.1 万居民）必须被硬门控拦截！
+    trimmed_bad = (
+        "## 个人简介\n\n具备空间数据分析经验。\n\n"
+        "## 项目与实践经历\n\n"
+        "**香港住房租金负担预测与社区服务缺口交互地图** [溯源: exp_06_hk_housing_ssv]\n\n"
+        "- 识别 579 个服务缺口街区并搭建交互地图。"
+    )
+    miss_ev = tailor._find_missing_key_evidence(trimmed_bad, ev_matrix, [cn_card])
+    assert len(miss_ev) == 1 and miss_ev[0]["anchor"] == "25.1 万", miss_ev
+    print("PASS: V2.1 #4 EN translated card matching & JD-locked key-evidence hard gate")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -614,4 +749,8 @@ if __name__ == "__main__":
     test_v20_ungrounded_method_buzzword_caught()
     test_v201_third_strong_internship_selected()
     test_v201_profile_ownership_escalation_caught()
-    print("\nALL 26 V2.0.1 REGRESSION TESTS PASSED!")
+    test_v21_eligibility_six_boundaries()
+    test_v21_en_seconds_regex_no_false_positive()
+    test_v21_en_ownership_and_rf_causal_confusion_caught()
+    test_v21_en_translated_card_not_false_missing_and_key_evidence_gate()
+    print("\nALL 30 V2.1 REGRESSION TESTS PASSED!")

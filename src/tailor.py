@@ -24,9 +24,9 @@ HARD_SKILL_LEXICON = [
     "Chrome Extension", "GitHub", "Excel",
 ]
 
-# 提取商业/量化指标数字（排除常见年份 2018-2030 与日期格式，支持千分位逗号如 $2,100）
+# 提取商业/量化指标数字（排除常见年份 2018-2030 与日期格式，支持千分位逗号如 $2,100；英文单位加 \b 边界防 10 server-side tests 误判为 10 s）
 METRIC_NUM_PATTERN = re.compile(
-    r"(?<!\d)(?:HK\$\s*\d+(?:,\d{3})*(?:\.\d+)?|\$\s*\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:,\d{3})*(?:\.\d+)?\s*(?:个百分点|百分点|pp|%|％|倍|万|萬|千|亿|k\+|M\+|名|人|份|家|个月|个|區|区|周|天|小时|ms|s|star|stars))",
+    r"(?<!\d)(?:HK\$\s*\d+(?:,\d{3})*(?:\.\d+)?|\$\s*\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:,\d{3})*(?:\.\d+)?\s*(?:个百分点|百分点|pp\b|%|％|倍|万|萬|千|亿|k\+|M\+|名|人|份|家|个月|个|區|区|周|天|小时|ms\b|s\b|sec\b|secs\b|stars?\b))",
     re.IGNORECASE,
 )
 
@@ -48,11 +48,21 @@ UNGROUNDED_INTEREST_PATTERNS = [
     re.compile(r"(?:genuine|strong|deep)\s+(?:interest|passion)\s+(?:in|for)\s+([A-Za-z0-9 &/\-]{3,32})", re.IGNORECASE),
 ]
 
-# V1.6 语义事实边界校验（0 LLM 成本）：拦截将“模拟/测算”夸大为“实际落地”、将“协助/带领下参与”夸大为“独立运营/全权负责”
+# V1.6 / V2.1 语义事实边界校验（0 LLM 成本，支持中英文）：
+# 1) 拦截将“模拟/测算”夸大为“实际落地”；2) 拦截将“协助/带领下参与”夸大为“独立运营/全权负责/independently operated”；
+# 3) 拦截将“随机森林预测模型”与“社区服务缺口识别”发生因果方法混淆。
 SIMULATION_ACTUAL_CLAIM_RE = re.compile(r"(实际覆盖|已覆盖|真实覆盖|成功覆盖|落地覆盖|实际服务|已服务)")
 SIMULATION_QUALIFIER_RE = re.compile(r"(模拟|仿真|测算|预估|假设|沙盘|理论)")
-OWNERSHIP_ESCALATION_RE = re.compile(r"(独立运营|独立负责全盘|独自操盘|独立主导全流程|全权负责|一人独立完成)")
+OWNERSHIP_ESCALATION_RE = re.compile(
+    r"(独立运营|独立负责全盘|独自操盘|独立主导全流程|全权负责|一人独立完成|"
+    r"independently\s+(?:operated|managed|ran)|solely\s+(?:operated|managed|ran))",
+    re.IGNORECASE,
+)
 SOURCE_COLLAB_MARKER_RE = re.compile(r"(在他人带领下|在导师指导下|协助|辅助|小组分工|组内负责|共同完成|配合|参与[^。\n]{0,36}运营)")
+CAUSAL_RF_GAP_CONFUSION_RE = re.compile(
+    r"(?:随机森林|Random\s+Forest)[^。\n]{0,24}(?:识别|发现|测算|定位)[^。\n]{0,14}(?:服务缺口|覆盖缺口|缺口街区|service\s+gaps?)",
+    re.IGNORECASE,
+)
 
 # V2.0 无依据 JD 方法论热词拦截（防止模型把 JD 原文里候选人未实际做过的方法论黑话硬抄进 Profile 或正文）
 UNGROUNDED_METHOD_BUZZWORDS = [
@@ -369,22 +379,29 @@ def verify_anti_hallucination(
                 if msg not in hallucinated_claims:
                     hallucinated_claims.append(msg)
 
-            # (b) 禁止将「在他人带领下/参与/协助」夸大为「独立运营/全权负责」
+            # (b) 禁止将「在他人带领下/参与/协助」夸大为「独立运营/全权负责/independently operated」
             own_claim = OWNERSHIP_ESCALATION_RE.search(clean_ln)
             if (
                 valid_cids
                 and own_claim
                 and SOURCE_COLLAB_MARKER_RE.search(line_corpus)
-                and own_claim.group(1) not in line_corpus
-                and not re.search(r"独立运营|独立主导|独自操盘|全权负责", line_corpus)
+                and own_claim.group(1).lower() not in line_corpus.lower()
+                and not re.search(r"独立运营|独立主导|独自操盘|全权负责|independently\s+operated", line_corpus, re.IGNORECASE)
             ):
                 msg = f"职责夸大(原库为协作/带领下参与，不可写成{own_claim.group(1)}:{','.join(valid_cids)})"
+                if msg not in hallucinated_claims:
+                    hallucinated_claims.append(msg)
+
+            # (c) V2.1 因果方法混淆拦截（防止把随机森林租金预测与15分钟步行圈/MCLP社区服务缺口识别混为一谈）
+            rf_conf = CAUSAL_RF_GAP_CONFUSION_RE.search(clean_ln)
+            if rf_conf and not CAUSAL_RF_GAP_CONFUSION_RE.search(line_corpus):
+                msg = f"因果混淆(随机森林用于预测而非识别服务缺口:{rf_conf.group(0)[:24]})"
                 if msg not in hallucinated_claims:
                     hallucinated_claims.append(msg)
         else:
             # 个人简介区同样拦截将“参与运营/协助”的某卡片夸大为“独立运营该业务”
             for own_m in OWNERSHIP_ESCALATION_RE.finditer(clean_ln):
-                window_after = clean_ln[own_m.start(): min(len(clean_ln), own_m.end() + 24)].lower()
+                window_after = clean_ln[own_m.start(): min(len(clean_ln), own_m.end() + 36)].lower()
                 for c in source_cards:
                     cid = c["meta"].get("id", "")
                     if cid not in card_corpus_map or c["meta"].get("category") in ("education", "domain_profile", "interests"):
@@ -392,8 +409,8 @@ def verify_anti_hallucination(
                     c_corpus = card_corpus_map[cid]
                     if (
                         SOURCE_COLLAB_MARKER_RE.search(c_corpus)
-                        and own_m.group(1) not in c_corpus
-                        and not re.search(r"独立运营|独立主导|独自操盘|全权负责", c_corpus)
+                        and own_m.group(1).lower() not in c_corpus.lower()
+                        and not re.search(r"独立运营|独立主导|独自操盘|全权负责|independently\s+operated", c_corpus, re.IGNORECASE)
                     ):
                         title_left = re.split(r"[|｜（(]", str(c["meta"].get("title", "")))[0].strip().lower()
                         brands = [b.lower() for b in re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", str(c["meta"].get("title", "")))]
@@ -496,8 +513,79 @@ def _find_missing_selected_cards(resume_body: str, selected_cards: list[dict]) -
             anchors.append(brand.lower())
         if len(org_left) >= 4 and org_left not in ("个人商业实践", "个人内容运营", "个人独立开源项目", "香港大学"):
             anchors.append(org_left.lower())
-        if not any(a in exp_low for a in anchors):
+        # V2.1 兼容英文简历对中文卡片标题的翻译：补充卡片中具辨识度的英文专有名词与核心唯一数值（如 2,619 / 555 / 405 / AlphaEarth / Longmen）
+        is_en_resume = len(re.findall(r"[A-Za-z]{4,}", exp_part)) >= 8 and len(re.findall(r"[\u4e00-\u9fa5]", exp_part)) < 20
+        if is_en_resume:
+            card_raw = f"{title_raw} {m.get('org', '')} {c.get('body', '')}"
+            for en_tok in re.findall(r"\b(?:MicaCV|Mica Space|TikTok|Bilibili|Xiaohongshu|Longmen|Luoyang|AlphaEarth|CSDI|Tabcut|IELTS|GEOG\d{4}|MCLP|Heads-up|Grottoes)\b", card_raw, re.IGNORECASE):
+                anchors.append(en_tok.lower())
+            for met in (m.get("verified_metrics") or []):
+                for num_tok in re.findall(r"\d[\d,\.]{2,}", str(met)):
+                    clean_num = num_tok.replace(",", "")
+                    if len(clean_num) >= 3 and not (2018 <= int(float(clean_num)) <= 2030 if clean_num.replace(".", "", 1).isdigit() else False):
+                        anchors.append(num_tok.lower())
+                        anchors.append(clean_num.lower())
+        exp_norm_num = re.sub(r"(?<=\d),(?=\d{3}\b)", "", exp_low)
+        if not any((a in exp_low or a in exp_norm_num) for a in anchors):
             missing.append(c)
+    return missing
+
+
+def _anchor_present_in_text(anchor: str, text: str) -> bool:
+    """检查 JD 锁定的关键证据锚点是否出现在简历正文中（兼容千分位逗号、空格及 25.1万 <-> 251,000）。"""
+    a = anchor.strip()
+    if not a:
+        return True
+    txt_compact = re.sub(r"[\s,，]", "", text).lower()
+    a_compact = re.sub(r"[\s,，]", "", a).lower()
+    if a_compact in txt_compact:
+        return True
+    # 若锚点含数字（如 "25.1 万" / "6 个佛龛" / "58 单"），允许匹配同数值核心（含英文 251k / 251,000 / 251000）
+    num_m = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", a)
+    if num_m:
+        num_plain = num_m.group().replace(",", "")
+        if re.search(rf"(?<!\d){re.escape(num_plain)}(?!\d)", txt_compact):
+            return True
+        if ("万" in a or "萬" in a) and num_plain.replace(".", "", 1).isdigit():
+            raw_val = int(round(float(num_plain) * 10000))
+            if str(raw_val) in txt_compact or f"{int(round(raw_val / 1000))}k" in txt_compact:
+                return True
+    return False
+
+
+def _find_missing_key_evidence(
+    resume_body: str,
+    evidence_matrix: list[dict] | None,
+    source_cards: list[dict],
+) -> list[dict]:
+    """
+    V2.1「JD 锁定关键证据硬门控」（0 LLM 成本）：
+    仅检查 `deep`（核心重点写透）经历的 `must_include_anchors`，且仅对**真实存在于该卡片原始事实库中**的锚点生效，
+    确保模型在压缩一页纸时绝不把最能回答“为什么招你”的硬核业务结果给删掉！
+    """
+    if not evidence_matrix:
+        return []
+    card_map = {str(c["meta"].get("id", "")): _card_corpus_text(c) for c in source_cards}
+    missing: list[dict] = []
+    for em in evidence_matrix:
+        if em.get("depth_budget") != "deep":
+            continue
+        cid = str(em.get("id", ""))
+        c_corpus = card_map.get(cid, "")
+        if not c_corpus:
+            continue
+        anchors = [str(a).strip() for a in (em.get("must_include_anchors") or []) if str(a).strip()]
+        for a in anchors:
+            # 只有真实存在于原卡片中的锚点才作为硬门槛，防止 selector 自己脑补锚点
+            if not _anchor_present_in_text(a, c_corpus):
+                continue
+            if not _anchor_present_in_text(a, resume_body):
+                missing.append({
+                    "id": cid,
+                    "title": em.get("title", cid),
+                    "anchor": a,
+                    "evidence": em.get("must_include_evidence", ""),
+                })
     return missing
 
 
@@ -510,22 +598,24 @@ def _auto_repair_hard_hallucinations(
     all_vault_cards: list[dict] | None = None,
     max_rounds: int = 2,
     required_selected_cards: list[dict] | None = None,
+    evidence_matrix: list[dict] | None = None,
 ) -> tuple[str, dict, list[dict]]:
     """
-    硬幻觉 + 入选经历漏写自动回炉自愈闭环（Auto-Repair Loop）：
-    1. 当确定性校验器检测到未授权数字 / 虚构硬技能 / 未授权承诺 / 跨卡片错位时定向删改；
-    2. 当模型静默漏写了已选中的核心经历卡片（如选中了 TikTok Shop 却没写进经历正文）时，定向补回并保持一页纸紧凑。
+    硬幻觉 + 入选经历漏写 + JD 锁定关键证据缺失 自动回炉自愈闭环（Auto-Repair Loop）：
+    1. 当确定性校验器检测到未授权数字 / 虚构硬技能 / 未授权承诺 / 跨卡片错位 / 语义越界时定向删改；
+    2. 当模型静默漏写已选中经历，或为了压缩字数删掉了 `deep` 核心经历的 JD 锁定关键证据锚点时，定向补回并保持 1 页紧凑。
     """
     repair_stats: list[dict] = []
     cur_body = resume_body
     cur_guard = guardrail
     req_cards = required_selected_cards or []
     cur_missing = _find_missing_selected_cards(cur_body, req_cards) if req_cards else []
+    cur_missing_ev = _find_missing_key_evidence(cur_body, evidence_matrix, source_cards)
     truth_ledger = _format_cards_as_truth_ledger(source_cards)
     lang_note = "保持原中文结构与流畅度" if language.upper() == "ZH" else "Keep original English structure and crispness"
 
     for _ in range(max_rounds):
-        if cur_guard["zero_hallucination_pass"] and not cur_missing:
+        if cur_guard["zero_hallucination_pass"] and not cur_missing and not cur_missing_ev:
             break
         issues = []
         if cur_guard.get("hallucinated_numbers"):
@@ -533,11 +623,16 @@ def _auto_repair_hard_hallucinations(
         if cur_guard.get("hallucinated_skills"):
             issues.append(f"- 事实库未出现的硬技能词：{', '.join(cur_guard['hallucinated_skills'])}")
         if cur_guard.get("hallucinated_claims"):
-            issues.append(f"- 未授权的承诺/无依据声明/错贴溯源：{', '.join(cur_guard['hallucinated_claims'])}")
+            issues.append(f"- 未授权的承诺/无依据声明/语义越界/错贴溯源：{', '.join(cur_guard['hallucinated_claims'])}")
         if cur_missing:
             miss_names = [f"{c['meta'].get('title', '')} (`[溯源: {c['meta'].get('id', '')}]`)" for c in cur_missing]
             issues.append(
                 f"- **静默漏写了以下已入选经历（必须补写入对应实习/项目经历模块，不能只在技能栏提及！）**：{'; '.join(miss_names)}"
+            )
+        if cur_missing_ev:
+            ev_desc = [f"{m['title']} 必须保留关键事实锚点「{m['anchor']}」（证据：{m['evidence']}）" for m in cur_missing_ev]
+            issues.append(
+                f"- **丢失了本 JD 锁定的核心硬核证据（必须补回进对应经历 Bullet，宁删过程虚词也绝不可删核心结果！）**：{'; '.join(ev_desc)}"
             )
         issue_block = "\n".join(issues)
 
@@ -545,8 +640,8 @@ def _auto_repair_hard_hallucinations(
 {issue_block}
 
 请执行**精准定向修复**，彻底消除上述问题并严格遵守：
-1. 对于违规数字/虚构硬技能/未授权声明：仅保留或替换为下方【唯一事实库】中对应卡片的真实内容，无则删除；
-2. 对于静默漏写的已入选经历：按【唯一事实库】该卡片的真实事实，用 1–2 条高密度 Bullet 补写入对应经历模块（并带上正确的 `[溯源: ...]`），同时适度精简次要经历字数以维持整体 1 页 A4 紧凑度；
+1. 对于违规数字/虚构硬技能/未授权声明/职责夸大/因果混淆：仅保留或替换为下方【唯一事实库】中对应卡片的真实内容，无则删除；
+2. 对于静默漏写的已入选经历或缺失的 JD 锁定关键证据：按【唯一事实库】该卡片的真实事实定向补回进对应经历 Bullet（并带上正确的 `[溯源: ...]`），同时适度精简次要修饰词以维持整体 1 页 A4 紧凑度；
 3. 严禁引入任何新的未授权数字、硬技能词或到岗/现居承诺；
 4. 保留原有黄金模块顺序与标题日期格式，{lang_note}；只输出修复后的纯净 Markdown 简历正文（不要输出顾问批注区）。
 
@@ -558,7 +653,7 @@ def _auto_repair_hard_hallucinations(
 """
         r = call_llm(
             prompt=repair_prompt,
-            system_prompt="你是精准的简历门控与完整性修复器，定向消除硬幻觉并补齐漏写的已入选经历，绝不引入新违规。",
+            system_prompt="你是精准的简历门控与完整性修复器，定向消除硬幻觉并补齐漏写的已入选经历与核心证据，绝不引入新违规。",
             provider=provider,
             temperature=0.0,
         )
@@ -570,17 +665,20 @@ def _auto_repair_hard_hallucinations(
             continue
         cand_guard = verify_anti_hallucination(cand_body, source_cards, all_vault_cards=all_vault_cards)
         cand_missing = _find_missing_selected_cards(cand_body, req_cards) if req_cards else []
-        cur_score = cur_guard["hallucination_count"] * 10 + len(cur_missing)
-        cand_score = cand_guard["hallucination_count"] * 10 + len(cand_missing)
+        cand_missing_ev = _find_missing_key_evidence(cand_body, evidence_matrix, source_cards)
+        cur_score = cur_guard["hallucination_count"] * 10 + len(cur_missing) * 5 + len(cur_missing_ev) * 2
+        cand_score = cand_guard["hallucination_count"] * 10 + len(cand_missing) * 5 + len(cand_missing_ev) * 2
         if not cand_guard.get("empty_or_truncated") and cand_score <= cur_score:
             cur_body = cand_body
             cur_guard = cand_guard
             cur_missing = cand_missing
-        if cur_guard["zero_hallucination_pass"] and not cur_missing:
+            cur_missing_ev = cand_missing_ev
+        if cur_guard["zero_hallucination_pass"] and not cur_missing and not cur_missing_ev:
             break
 
     cur_guard = dict(cur_guard)
     cur_guard["missing_selected_cards"] = [c["meta"].get("id", "") for c in cur_missing]
+    cur_guard["missing_key_evidence"] = cur_missing_ev
     return cur_body, cur_guard, repair_stats
 
 
@@ -617,9 +715,11 @@ def _format_evidence_matrix_block(
             )
             reqs = "、".join(em.get("matched_requirements") or []) or "通用迁移能力"
             ev = (em.get("must_include_evidence") or "").strip()
+            anchors = [str(a).strip() for a in (em.get("must_include_anchors") or []) if str(a).strip()]
             ev_part = f"；必写核心证据：{ev}" if ev else ""
+            anc_part = f"；【硬性必保事实锚点，绝不可删】：{', '.join(anchors)}" if (anchors and em.get("depth_budget") == "deep") else ""
             lines.append(
-                f"  {idx}. [{em.get('id', '')}] {em.get('title', '')} | {budget_label} | 证明能力：{reqs}{ev_part}"
+                f"  {idx}. [{em.get('id', '')}] {em.get('title', '')} | {budget_label} | 证明能力：{reqs}{ev_part}{anc_part}"
             )
     lines.append(
         "■ 强制自检：每段入选经历动笔前都必须先回答「这段证明了哪项 JD 核心能力？」；"
@@ -642,7 +742,7 @@ def tailor_resume_md(
     interests_text: str = "",
     jd_core_requirements: list[str] | None = None,
     evidence_matrix: list[dict] | None = None,
-    include_exemplars: bool = True,
+    include_exemplars: bool = False,
 ) -> dict:
     """
     执行 Step 4：基于双轴标杆范式 + 团队情报 + 唯一事实库，生成 Markdown 定制简历与顾问批注，
@@ -705,8 +805,8 @@ def tailor_resume_md(
    - **永久禁词规范**：严禁出现「观摩」「中外合作」「网页版」「预计」等字样（协作参与写「协作/协助」而非「观摩」）。
    - **按岗位受众翻译表达视角与语义边界红线（拒绝堆砌黑话与失真夸大）**：
      - 面向管培生、产品、运营、市场、商分等非纯研发岗写 AI/数据项目时，**每段经历必须回答“这段证明了候选人适合目标 JD 的哪项核心能力？”**，突出“发现业务痛点 → 方案取舍与推进 → 可验证业务/效率结果”的解决思路，而非罗列技术架构与模型术语；
-     - **保高价值结果压缩铁律**：为了控制在 1 页纸或缩短句长时，**只删过程铺垫与冗余虚词，绝对不能砍掉最具业务/决策价值的核心结果**（例如总覆盖人数、总成交额、核心盲区数量或基线降幅）；
-     - **严守职责、模拟与方法论边界**：原库写“参与/协助/在他人带领下”时绝不可写成“独立运营/全权负责”；小组合作项目须写明个人分工（如“负责建模与验证”）；原库写“模拟/测算覆盖”时绝不可写成“实际覆盖/已覆盖”；**严禁把 JD 里候选人原库从未实际做过的方法论黑话（如“漏斗拆解”“A/B实验体系”）生搬硬套进个人简介或正文**；量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
+     - **保高价值结果与业务说服力铁律（宁可少砍高价值细节，也绝不为求短而“失血”）**：为了控制在 1 页纸或缩短句长时，**只删过程铺垫与冗余虚词，绝对不能砍掉最具业务/决策价值的核心结果与本岗锁定事实锚点**（例如总覆盖人数、总成交额、核心盲区数量或基线降幅）；核心 `deep` 经历须把“痛点 → 具体做法 → 业务价值/可验证产出”写扎实，不要过度缩成干瘪的一句话；
+     - **严守职责、模拟、因果与方法论边界**：原库写“参与/协助/在他人带领下”时绝不可写成“独立运营/全权负责/independently operated”；小组合作项目须写明个人分工（如“负责建模与验证”）；原库写“模拟/测算覆盖”时绝不可写成“实际覆盖/已覆盖”；**严禁混淆不同分析阶段的方法与结论（如原库用随机森林预测租金负担、另用 15 分钟步行圈与 Greedy MCLP 识别社区服务缺口，绝不可写成“用随机森林识别服务缺口”）**；**严禁把 JD 里候选人原库从未实际做过的方法论黑话（如“漏斗拆解”“A/B实验体系”）生搬硬套进个人简介或正文**；量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
    - 当前求职类型为 **{"实习生岗位（侧重快速上手、执行靠谱度、实操作品与可迁移潜力）" if job_type == "intern" else "正式全职岗位（侧重业务闭环、量化产出与独立负责深度）"}**。
    - 如果事实库中包含 `exp_00_domain_profile`（用户主动采访补充的行业体验/游戏理解等真实积累），请自然融入「个人简介」或对应模块，增强团队贴合度。
 5. {lang_instruction}
@@ -753,8 +853,9 @@ def tailor_resume_md(
     body_md, notes_md = _split_resume_and_advisor_notes(res["text"])
     guardrail = verify_anti_hallucination(body_md, all_source_cards, all_vault_cards=eff_vault_cards)
     missing_selected = _find_missing_selected_cards(body_md, selected_cards)
+    missing_key_ev = _find_missing_key_evidence(body_md, evidence_matrix, all_source_cards)
     repair_stats: list[dict] = []
-    if (not guardrail["zero_hallucination_pass"]) or missing_selected:
+    if (not guardrail["zero_hallucination_pass"]) or missing_selected or missing_key_ev:
         body_md, guardrail, repair_stats = _auto_repair_hard_hallucinations(
             body_md,
             guardrail,
@@ -764,10 +865,12 @@ def tailor_resume_md(
             all_vault_cards=eff_vault_cards,
             max_rounds=2,
             required_selected_cards=selected_cards,
+            evidence_matrix=evidence_matrix,
         )
     else:
         guardrail = dict(guardrail)
         guardrail["missing_selected_cards"] = []
+        guardrail["missing_key_evidence"] = []
     full_md = f"{body_md.strip()}\n\n{notes_md}".strip() if notes_md else body_md.strip()
     stats = _merge_llm_stats(stats, repair_stats)
 

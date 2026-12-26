@@ -790,6 +790,7 @@ def _worker_stage2(
     base_snap: dict,
     jd_core_requirements: list | None = None,
     evidence_matrix: list | None = None,
+    include_exemplars: bool = False,
 ) -> dict:
     auto_gen_provider = "deepseek" if lang == "ZH" else "gemini"
     auto_judge_provider = "gemini" if auto_gen_provider == "deepseek" else "deepseek"
@@ -829,6 +830,7 @@ def _worker_stage2(
         interests_text=user_interests,
         jd_core_requirements=jd_core_requirements,
         evidence_matrix=evidence_matrix,
+        include_exemplars=include_exemplars,
     )
     md_path = out_dir / f"{job_id}_resume_{lang.lower()}.md"
     md_path.write_text(tres["full_md"], encoding="utf-8")
@@ -1585,7 +1587,9 @@ if st.session_state["view_mode"] == "agent":
 
                 # 0 成本投前硬门槛预检（届别 / 学历 / 最短实习时长），花钱生成前提前告警！
                 _edu_cards_pre = [c for c in cards if c["meta"].get("category") == "education"]
-                _elig_warns = check_jd_eligibility(st.session_state["jd_text"], _edu_cards_pre, user_profile)
+                _elig_warns = check_jd_eligibility(
+                    st.session_state["jd_text"], _edu_cards_pre, user_profile, all_cards=cards
+                )
                 if _elig_warns:
                     warn_lines = [f"- **{w['title']}**：{w['detail']}" for w in _elig_warns]
                     st.warning("⚠️ **岗位硬门槛预检预警（生成简历前建议先确认资格）**\n\n" + "\n".join(warn_lines))
@@ -1704,6 +1708,12 @@ if st.session_state["view_mode"] == "agent":
                     else:
                         st.session_state["user_interests"] = ""
 
+                    _include_exemplars = st.checkbox(
+                        "启用权威简历微案例风格引导（实验性可选项，默认关闭以优先保真关键证据）",
+                        value=False,
+                        key=f"include_exemplars_{st.session_state['job_id']}",
+                    )
+
                 with col_gap:
                     st.markdown("**2. 主动缺口采访**（可选：默认仅用于本次简历，勾选才带日期沉淀入库）")
                     answers_payload = []
@@ -1780,6 +1790,7 @@ if st.session_state["view_mode"] == "agent":
                                     "depth_budget": _ci.get("depth_budget", "concise"),
                                     "matched_requirements": _ci.get("matched_requirements") or [],
                                     "must_include_evidence": _ci.get("must_include_evidence") or "",
+                                    "must_include_anchors": _ci.get("must_include_anchors") or [],
                                     "reason": _ci.get("reason", ""),
                                 })
                         _start_bg_job(
@@ -1806,6 +1817,7 @@ if st.session_state["view_mode"] == "agent":
                                 "base_snap": base_snap,
                                 "jd_core_requirements": list(_sel_obj.get("jd_core_requirements") or []),
                                 "evidence_matrix": _final_ev_matrix,
+                                "include_exemplars": bool(_include_exemplars),
                             },
                         )
                         st.rerun()
