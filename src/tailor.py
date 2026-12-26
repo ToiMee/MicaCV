@@ -89,17 +89,10 @@ def _card_corpus_text(card: dict) -> str:
     ])
 
 
-def _match_header_card_ids(line: str, source_cards: list[dict]) -> list[str]:
-    """根据 `[溯源: exp_xx]` 标签或标题唯一匹配，将简历条目绑定到对应的原子事实卡片 ID。"""
-    tag_ids = re.findall(r"\[溯源:\s*([^\]]+)\]", line)
-    if tag_ids:
-        out = []
-        for grp in tag_ids:
-            for cid in re.split(r"[,，、\s]+", grp.strip()):
-                if cid:
-                    out.append(cid)
-        return out
-    plain = re.sub(r"[*#`]", "", line).strip()
+def _match_title_card_ids(line: str, source_cards: list[dict]) -> list[str]:
+    """仅按条目标题文本匹配对应的原子事实卡片 ID（用于校验 [溯源: ...] 标签是否被错贴）。"""
+    cleaned = re.sub(r"\[溯源:[^\]]+\]", "", line)
+    plain = re.sub(r"[*#`]", "", cleaned).strip()
     if not plain or plain.startswith("-"):
         return []
     head_left = re.split(r"[|｜]", plain)[0].strip().lower()
@@ -108,12 +101,34 @@ def _match_header_card_ids(line: str, source_cards: list[dict]) -> list[str]:
     matched = []
     for c in source_cards:
         cid = c["meta"].get("id", "")
-        if c["meta"].get("category") in ("domain_profile", "interests"):
+        if c["meta"].get("category") in ("domain_profile", "interests") or cid.startswith("ephemeral_"):
             continue
         title_left = re.split(r"[|｜]", str(c["meta"].get("title", "")))[0].strip().lower()
         if len(title_left) >= 3 and (title_left in head_left or head_left in title_left):
             matched.append(cid)
     return matched if len(matched) == 1 else []
+
+
+def _match_header_card_ids(line: str, source_cards: list[dict]) -> tuple[list[str], str]:
+    """
+    结合条目标题与 `[溯源: exp_xx]` 标签绑定对应卡片 ID；
+    若标题明确指向卡片 A，却被错贴了卡片 B 的溯源标签，优先锁定标题对应的真实卡片 A 并返回错贴告警！
+    """
+    title_cids = _match_title_card_ids(line, source_cards)
+    tag_groups = re.findall(r"\[溯源:\s*([^\]]+)\]", line)
+    tag_cids = [
+        cid
+        for grp in tag_groups
+        for cid in re.split(r"[,，、\s]+", grp.strip())
+        if cid
+    ]
+    if title_cids and tag_cids and not (set(title_cids) & set(tag_cids)):
+        return title_cids, f"溯源标签错贴({','.join(tag_cids)}≠{','.join(title_cids)})"
+    if title_cids:
+        return title_cids, ""
+    if tag_cids:
+        return tag_cids, ""
+    return [], ""
 
 
 # 指标单位语义组：防止原库里的 "3%" 误放行简历里编造的 "3天" 或 "3个月"
@@ -251,29 +266,38 @@ def verify_anti_hallucination(
         st_ln = raw_ln.strip()
         if not st_ln:
             continue
-        if st_ln.startswith("##"):
+        if re.match(r"^#{1,2}\s+", st_ln):
             current_entry_cids = []
             in_summary_section = bool(re.search(r"个人简介|profile|summary|技能|skills", st_ln, re.IGNORECASE))
             continue
 
         is_bullet = bool(re.match(r"^[-*+]\s+", st_ln))
-        is_entry_header = (not is_bullet) and (st_ln.startswith("**") or st_ln.startswith("###"))
+        is_entry_header = (not is_bullet) and (st_ln.startswith("**") or bool(re.match(r"^#{3,4}\s+", st_ln)))
         if in_summary_section:
             active_cids = []
         else:
-            # 仅在条目标题行通过标题或溯源匹配卡片；在普通要点行只认显式 [溯源: ...] 标签，否则沿用当前条目标题的卡片归属
+            # 仅在条目标题行（含 **标题** 或 ### 三级标题）核对标题与溯源标签是否一致；错贴溯源标签直接告警并锁定真实标题卡片
             if is_entry_header:
-                current_entry_cids = _match_header_card_ids(st_ln, source_cards)
+                current_entry_cids, tag_mismatch_msg = _match_header_card_ids(st_ln, source_cards)
+                if tag_mismatch_msg and tag_mismatch_msg not in hallucinated_claims:
+                    hallucinated_claims.append(tag_mismatch_msg)
                 active_cids = current_entry_cids
             else:
                 explicit_tags = re.findall(r"\[溯源:\s*([^\]]+)\]", st_ln)
                 if explicit_tags:
-                    active_cids = [
+                    tag_cids = [
                         cid
                         for grp in explicit_tags
                         for cid in re.split(r"[,，、\s]+", grp.strip())
                         if cid
                     ]
+                    if current_entry_cids and not (set(current_entry_cids) & set(tag_cids)):
+                        msg = f"溯源标签错贴({','.join(tag_cids)}≠{','.join(current_entry_cids)})"
+                        if msg not in hallucinated_claims:
+                            hallucinated_claims.append(msg)
+                        active_cids = current_entry_cids
+                    else:
+                        active_cids = tag_cids
                 else:
                     active_cids = current_entry_cids
 
@@ -465,7 +489,13 @@ def tailor_resume_md(
             "body": f"- 个人兴趣爱好：{interests_clean}",
         })
     all_source_cards = education_cards + selected_cards + interest_cards
-    eff_vault_cards = (list(all_vault_cards) + interest_cards) if all_vault_cards else None
+    # 确保全库技能白名单始终包含本次临时补充卡片（如 ephemeral_gap_note）与兴趣卡，杜绝 V1 误杀临时补充的真实技能！
+    if all_vault_cards:
+        existing_ids = {c["meta"].get("id") for c in all_vault_cards}
+        extra_src = [c for c in all_source_cards if c["meta"].get("id") not in existing_ids]
+        eff_vault_cards = list(all_vault_cards) + extra_src
+    else:
+        eff_vault_cards = None
     has_direct_internship = any(c["meta"].get("category") == "internship" for c in selected_cards)
     rubric_text = build_rubric_guidance(
         role_key=role_key,

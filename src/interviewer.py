@@ -42,14 +42,22 @@ def check_jd_eligibility(
         for c in (education_cards or [])
     )
 
-    # 1. 毕业届别核验
-    jd_cohorts: set[int] = set()
-    for m in re.finditer(r"(202[5-9])\s*(?:届|年(?:全日制)?(?:应届|毕业))|(?:class\s+of\s+)(202[5-9])", jd, re.IGNORECASE):
-        yr = int(m.group(1) or m.group(2))
-        jd_cohorts.add(yr)
-    # 兼容 "26届" / "27届" 简写
-    for m in re.finditer(r"(?<!\d)(2[5-9])\s*届", jd):
-        jd_cohorts.add(2000 + int(m.group(1)))
+    # 1. 毕业届别核验（精准区分硬门槛 vs “优先/毕业年份不限”等软偏好，避免误报！）
+    no_cohort_limit = bool(re.search(r"毕业年份不限|届别不限|不限届别|毕业时间不限|年级不限", jd))
+    jd_hard_cohorts: set[int] = set()
+    if not no_cohort_limit:
+        for m in re.finditer(
+            r"(202[5-9])\s*(?:届|年(?:全日制)?(?:应届|毕业))|(?:class\s+of\s+)(202[5-9])|(?<!\d)(2[5-9])\s*届",
+            jd,
+            re.IGNORECASE,
+        ):
+            raw_y = m.group(1) or m.group(2) or m.group(3)
+            yr = int(raw_y) if len(raw_y) == 4 else 2000 + int(raw_y)
+            tail = jd[m.end(): m.end() + 10]
+            # 若紧跟“优先 / 加分 / 佳 / 均可”，属于软加分项而非硬门槛，不发硬拦截预警
+            if re.search(r"^(?:[\u4e00-\u9fa5]{0,4})?(?:优先|加分|更佳|均可)", tail):
+                continue
+            jd_hard_cohorts.add(yr)
 
     cand_grad_years: list[int] = []
     for c in (education_cards or []):
@@ -63,11 +71,11 @@ def check_jd_eligibility(
             if yrs:
                 cand_grad_years.append(max(yrs))
 
-    if jd_cohorts and cand_grad_years:
+    if jd_hard_cohorts and cand_grad_years:
         highest_grad = max(cand_grad_years)
         # 若 JD 明确限定届别且候选人最高学历毕业年份不在要求集合内，提前预警
-        if highest_grad not in jd_cohorts:
-            req_str = " / ".join(f"{y}届" for y in sorted(jd_cohorts))
+        if highest_grad not in jd_hard_cohorts:
+            req_str = " / ".join(f"{y}届" for y in sorted(jd_hard_cohorts))
             all_str = "、".join(f"{y}" for y in sorted(set(cand_grad_years)))
             warnings.append({
                 "type": "graduation_cohort",
@@ -76,17 +84,37 @@ def check_jd_eligibility(
                 "detail": f"JD 提及届别要求为【{req_str}】，而你事实库中最高学历预计毕业年份为 **{highest_grad}**（全部学历结束年份：{all_str}）。建议先核实是否接受当前届别，再决定是否花钱生成简历。",
             })
 
-    # 2. 学历门槛核验
+    # 2. 学历门槛核验（排除“本科或博士在读均可 / 硕博优先 / 本硕博”等可选或优先表述）
     has_phd = bool(re.search(r"博士|Ph\.?D|Doctor", edu_text, re.IGNORECASE))
     has_master = has_phd or bool(re.search(r"硕士|研究生|MSc|M\.S\.|Master|MBA|MPhil", edu_text, re.IGNORECASE))
-    if re.search(r"(?:博士(?:学历|研究生|在读|及以上)|Ph\.?D\s+required)", jd, re.IGNORECASE) and not has_phd:
+    phd_required = False
+    for pm in re.finditer(r"(?:博士(?:学历|研究生|在读|及以上)|Ph\.?D\s+required)", jd, re.IGNORECASE):
+        ctx_before = jd[max(0, pm.start() - 8): pm.start()]
+        ctx_after = jd[pm.end(): pm.end() + 8]
+        if re.search(r"(?:本科|硕士|研究生|本硕)[或/、及与]\s*$", ctx_before):
+            continue
+        if re.search(r"^(?:均可|优先|加分|更佳)", ctx_after):
+            continue
+        phd_required = True
+        break
+
+    master_required = False
+    for mm in re.finditer(r"(?:硕士及以上|研究生及以上|Master'?s?\s+(?:degree\s+)?required)", jd, re.IGNORECASE):
+        ctx_before = jd[max(0, mm.start() - 8): mm.start()]
+        ctx_after = jd[mm.end(): mm.end() + 8]
+        if re.search(r"(?:本科)[或/、]\s*$", ctx_before) or re.search(r"^(?:优先|加分|更佳)", ctx_after):
+            continue
+        master_required = True
+        break
+
+    if phd_required and not has_phd:
         warnings.append({
             "type": "degree",
             "severity": "high",
             "title": "学历门槛预警（要求博士）",
             "detail": "JD 明确要求博士学历/在读，事实库中暂未检测到博士教育经历，建议确认是否放宽至硕士。",
         })
-    elif re.search(r"(?:硕士及以上|研究生及以上|Master'?s?\s+(?:degree\s+)?required)", jd, re.IGNORECASE) and not has_master:
+    elif master_required and not has_master:
         warnings.append({
             "type": "degree",
             "severity": "high",

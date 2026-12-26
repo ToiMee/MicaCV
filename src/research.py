@@ -202,7 +202,8 @@ def verify_intel_citations(report_text: str, allowed_urls: set[str] | None = Non
             elif allowed_urls is not None:
                 valid_urls = [u for u in found_urls if _url_in_allowed(u, allowed_urls)]
                 bad_urls = [u for u in found_urls if u not in valid_urls]
-                if valid_urls:
+                # 逐个链接严格核验：同一句中只要混入任意 1 个未命中真实检索结果的假链接，即整行拦截告警！
+                if valid_urls and not bad_urls:
                     verified_claims += 1
                     checked_lines.append(line)
                 else:

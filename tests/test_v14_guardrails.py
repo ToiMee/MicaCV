@@ -210,6 +210,75 @@ def test_arch3_cross_vendor_fallback_honestly_flagged():
     print("PASS: Arch #3 same-vendor judge fallback honestly flagged")
 
 
+def test_v141_h3_heading_and_mismatched_source_tag_caught():
+    h3_swapped_md = (
+        "## 个人简介\n\n具备产品与空间数据分析经验，能够独立发现业务问题并落地可验证工具。\n\n"
+        "## 项目与实践经历\n\n"
+        "### TikTok Shop 跨境电商运营 | 2025.03–2025.06 [溯源: exp_a_bilibili]\n\n"
+        "- 独立剪辑视频获 62 万播放，2 个月成交 58 单、GMV 达 2,100 美元。"
+    )
+    audit = tailor.verify_anti_hallucination(h3_swapped_md, [SAMPLE_CARD_A, SAMPLE_CARD_B])
+    assert not audit["zero_hallucination_pass"], f"H3 + wrong tag bypass failed: {audit}"
+    assert any("62 万" in x for x in audit["hallucinated_numbers"]), audit
+    assert any("溯源标签错贴" in c for c in audit["hallucinated_claims"]), audit
+    print("PASS: V1.4.1 #1 H3 heading & mismatched [溯源] tag caught")
+
+
+def test_v141_ephemeral_skill_in_v1_tailor_not_false_positive():
+    ephemeral_card = {
+        "meta": {
+            "id": "ephemeral_gap_note",
+            "title": "本次投递临时补充事实",
+            "category": "domain_profile",
+            "verified_skills": [],
+            "verified_metrics": ["7 天"],
+        },
+        "body": "- 完成 7 天的 Figma 原型测试并产出交互稿。",
+    }
+    mock_resume = (
+        "## 个人简介\n\n具备跨境电商实践与原型测试经验，善于从用户反馈中迭代方案并推动项目落地。\n\n"
+        "## 项目与实践经历\n\n"
+        "**TikTok Shop 跨境电商运营** | 2025.03–2025.06 [溯源: exp_b_tiktok]\n\n"
+        "- 2 个月成交 58 单、GMV 达 2,100 美元，并完成 7 天的 Figma 原型测试。\n\n"
+        "## 技能\n\n- Tabcut、Figma"
+    )
+    with patch("src.tailor.call_llm", return_value={
+        "text": mock_resume, "prompt_tokens": 100, "completion_tokens": 100, "total_tokens": 200,
+        "latency_sec": 1.0, "cost_usd": 0.0002, "provider": "deepseek", "model": "deepseek-chat", "fallback_used": False,
+    }):
+        out = tailor.tailor_resume_md(
+            selected_cards=[SAMPLE_CARD_B, ephemeral_card],
+            education_cards=[],
+            jd_text="产品实习生",
+            all_vault_cards=[SAMPLE_CARD_A, SAMPLE_CARD_B],
+        )
+    assert out["anti_hallucination_audit"]["zero_hallucination_pass"], out["anti_hallucination_audit"]
+    assert "Figma" not in out["anti_hallucination_audit"]["hallucinated_skills"]
+    print("PASS: V1.4.1 #2 ephemeral skill (Figma) preserved in V1 whitelist")
+
+
+def test_v141_mixed_valid_and_fake_url_same_line_blocked():
+    allowed = {"https://www.artron.com.cn/news/2026/real"}
+    report = (
+        "### 一、L1 公司使命\n"
+        "- 雅昌 2026 年发布 5 款新服务（来源: https://www.artron.com.cn/news/2026/real ；"
+        "https://www.fake-artron-2026.com/fake , 2026）。\n"
+    )
+    res = verify_intel_citations(report, allowed_urls=allowed)
+    assert res["verified_claims"] == 0, res
+    assert res["verifiability_rate_pct"] == 0.0, res
+    assert "https://www.fake-artron-2026.com/fake" in res["fabricated_urls"]
+    print("PASS: V1.4.1 #3 mixed valid+fake URLs on same line blocked")
+
+
+def test_v141_soft_preferences_not_flagged_as_hard_eligibility_blocks():
+    edu_cards = [{"meta": {"title": "香港大学 硕士", "period": "2025.09–2026.11"}, "body": "MSc 2025.09-2026.11"}]
+    jd_soft = "文化科技实习生：2027届优先，毕业年份不限；本科或博士在读均可。"
+    warns = check_jd_eligibility(jd_soft, edu_cards)
+    assert warns == [], f"Soft preference/optional degree falsely triggered warning: {warns}"
+    print("PASS: V1.4.1 #4 soft preferences and optional degrees not falsely flagged")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -220,4 +289,8 @@ if __name__ == "__main__":
     test_arch1_ungrounded_interest_fabrication_caught()
     test_arch2_preflight_eligibility_check()
     test_arch3_cross_vendor_fallback_honestly_flagged()
-    print("\nALL 9 V1.4 REGRESSION TESTS PASSED!")
+    test_v141_h3_heading_and_mismatched_source_tag_caught()
+    test_v141_ephemeral_skill_in_v1_tailor_not_false_positive()
+    test_v141_mixed_valid_and_fake_url_same_line_blocked()
+    test_v141_soft_preferences_not_flagged_as_hard_eligibility_blocks()
+    print("\nALL 13 V1.4.1 REGRESSION TESTS PASSED!")
