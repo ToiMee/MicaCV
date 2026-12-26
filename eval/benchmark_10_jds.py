@@ -199,13 +199,15 @@ def main():
         mica_cost = round(cls_stats["cost_usd"] + sel_stats["cost_usd"] + mica_res["stats"]["cost_usd"], 6)
 
         # ---- C. 跨厂商匿名 A/B 盲测（生成用 DeepSeek 则裁判用 Gemini，生成用 Gemini 则裁判用 DeepSeek！）----
-        judge_provider = "gemini" if gen_provider == "deepseek" else "deepseek"
+        actual_gen_provider = mica_res["stats"].get("provider", gen_provider)
+        judge_provider = "gemini" if actual_gen_provider.startswith("deepseek") else "deepseek"
         ab = pairwise_ab_eval(
             original_resume=base_md,
             tailored_resume=mica_res["resume_body_md"],
             jd_text=item["jd"],
             judge_provider=judge_provider,
             seed=100 + idx,
+            generator_provider=actual_gen_provider,
         )
 
         row = {
@@ -233,7 +235,8 @@ def main():
             "mica_distractor_included": mica_has_distractor,
             "mica_cost_usd": mica_cost,
             "ab_winner_vs_base_ai": ab["winner"],
-            "judge_model": judge_provider,
+            "judge_model": ab.get("actual_judge_provider", judge_provider),
+            "is_true_cross_vendor": ab.get("is_true_cross_vendor", True),
         }
         results.append(row)
         print(

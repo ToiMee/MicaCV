@@ -28,6 +28,7 @@ from src.ingest import load_resume_text, merge_into_existing_card, parse_and_mer
 from src.interviewer import (
     METRIC_EXTRACT_RE,
     apply_gap_answers_to_vault,
+    check_jd_eligibility,
     extract_dated_supplements,
     generate_gap_questions,
     resolve_target_card,
@@ -581,11 +582,32 @@ SESSION_PERSIST_KEYS = [
     "flow_stage", "job_id", "company_name", "source_url", "platform",
     "target_lang", "job_type", "jd_text", "user_focus", "jd_profile", "intel_result",
     "selection_result", "selection_model", "selected_ids", "user_interests", "gap_questions",
-    "gap_answers", "gap_model", "tailor_result", "edited_resume_md",
+    "gap_answers", "ephemeral_gap_notes", "gap_model", "tailor_result", "edited_resume_md",
     "v1_resume_md", "v2_resume_md", "active_resume_ver", "refine_done",
     "refine_meta", "critique_result", "ab_result", "pdf_result",
     "last_saved_md_path",
 ]
+
+
+def _build_ephemeral_gap_cards(ephemeral_notes: list[str] | None) -> list[dict]:
+    """将本次投递临时补充（未写入事实库）构建为临时事实卡，确保 V1、V2 与导出门锁全程一致不误报。"""
+    cleaned = [str(x).strip() for x in (ephemeral_notes or []) if str(x).strip()]
+    if not cleaned:
+        return []
+    lines = [f"- {t}" for t in cleaned]
+    metrics = []
+    for t in cleaned:
+        metrics.extend(METRIC_EXTRACT_RE.findall(t))
+    return [{
+        "meta": {
+            "id": "ephemeral_gap_note",
+            "title": "本次投递临时补充事实（不写入本地事实库）",
+            "category": "domain_profile",
+            "verified_skills": [],
+            "verified_metrics": list(dict.fromkeys(metrics)),
+        },
+        "body": "\n".join(lines),
+    }]
 
 
 def _write_session_snapshot_dict(o_dir: Path, snap: dict):
@@ -774,22 +796,8 @@ def _worker_stage2(
     ephemeral_only = [a for a in answers_payload if not a.get("save_to_vault") and str(a.get("answer", "")).strip()]
 
     updated = apply_gap_answers_to_vault(to_vault, cards, vault_dir) if to_vault else []
-    ephemeral_cards = []
-    if ephemeral_only:
-        lines = [f"- {a['answer'].strip()}" for a in ephemeral_only]
-        ephemeral_metrics = []
-        for a in ephemeral_only:
-            ephemeral_metrics.extend(METRIC_EXTRACT_RE.findall(str(a["answer"])))
-        ephemeral_cards.append({
-            "meta": {
-                "id": "ephemeral_gap_note",
-                "title": "本次投递临时补充事实（不写入本地事实库）",
-                "category": "domain_profile",
-                "verified_skills": [],
-                "verified_metrics": list(dict.fromkeys(ephemeral_metrics)),
-            },
-            "body": "\n".join(lines),
-        })
+    ephemeral_notes = [str(a["answer"]).strip() for a in ephemeral_only]
+    ephemeral_cards = _build_ephemeral_gap_cards(ephemeral_notes)
 
     if updated and ephemeral_only:
         job["logs"].append(f"01 · 已带日期沉淀进 {len(updated)} 张老卡片；另有 {len(ephemeral_only)} 条仅用于本次简历，未改动事实库。")
@@ -834,7 +842,14 @@ def _worker_stage2(
         if x
     )
     judge_resume_view = f"[简历顶部页眉已展示：{hdr_meta}]\n\n{clean_body}" if hdr_meta else clean_body
-    cres = critique_resume(judge_resume_view, jd_text, judge_provider=auto_judge_provider, job_type=job_type)
+    actual_gen_provider = tres["stats"].get("provider", auto_gen_provider)
+    cres = critique_resume(
+        judge_resume_view,
+        jd_text,
+        judge_provider=auto_judge_provider,
+        job_type=job_type,
+        generator_provider=actual_gen_provider,
+    )
     ab = None
     if (original_resume_text or "").strip():
         ab = pairwise_ab_eval(
@@ -843,6 +858,7 @@ def _worker_stage2(
             jd_text,
             judge_provider=auto_judge_provider,
             job_type=job_type,
+            generator_provider=actual_gen_provider,
         )
 
     audit = tres["anti_hallucination_audit"]
@@ -860,6 +876,7 @@ def _worker_stage2(
         "selected_ids": selected_ids,
         "user_interests": user_interests,
         "gap_answers": gap_answers,
+        "ephemeral_gap_notes": ephemeral_notes,
         "tailor_result": tres,
         "edited_resume_md": tres["full_md"],
         "v1_resume_md": tres["full_md"],
@@ -887,6 +904,7 @@ def _worker_refine(
     approved: list,
     selected_ids: list,
     user_interests: str,
+    ephemeral_gap_notes: list,
     v1_resume_md: str,
     vault_dir: Path,
     out_dir: Path,
@@ -907,8 +925,9 @@ def _worker_refine(
         if (user_interests or "").strip()
         else []
     )
-    src_cards = edu_cards + [cmap[cid] for cid in selected_ids if cid in cmap] + domain_cards + interest_cards
-    eff_vault_cards = list(fresh_cards) + interest_cards
+    ephemeral_cards = _build_ephemeral_gap_cards(ephemeral_gap_notes)
+    src_cards = edu_cards + [cmap[cid] for cid in selected_ids if cid in cmap] + domain_cards + interest_cards + ephemeral_cards
+    eff_vault_cards = list(fresh_cards) + interest_cards + ephemeral_cards
 
     v1_body, notes_tail = _split_resume_and_advisor_notes(v1_resume_md)
     job["logs"].append("01 · 正在按批准的修改建议生成 V2 精修版并执行反幻觉核验...")
@@ -936,12 +955,14 @@ def _worker_refine(
     hdr_prefix = f"[简历顶部页眉已展示：{hdr_meta}]\n\n" if hdr_meta else ""
     v1_clean = hdr_prefix + clean_resume_md_for_export(v1_resume_md)
     v2_clean = hdr_prefix + clean_resume_md_for_export(v2_full)
+    actual_gen_p = ref["stats"].get("provider", auto_gen_p)
     reg_ab = pairwise_ab_eval(
         original_resume=v1_clean,
         tailored_resume=v2_clean,
         jd_text=jd_text,
         judge_provider=auto_judge_p,
         job_type=job_type,
+        generator_provider=actual_gen_p,
     )
 
     refine_meta = {
@@ -950,6 +971,8 @@ def _worker_refine(
         "audit": ref["anti_hallucination_audit"],
         "ab": reg_ab,
         "judge_model": reg_ab["stats"]["model"],
+        "is_true_cross_vendor": reg_ab.get("is_true_cross_vendor", True),
+        "judge_fallback_used": reg_ab.get("judge_fallback_used", False),
     }
     v2_hall_ok = ref["anti_hallucination_audit"]["zero_hallucination_pass"]
     use_v2 = v2_hall_ok and (reg_ab["winner"] != "original")
@@ -1147,6 +1170,7 @@ def _init_state():
         "user_interests": "",
         "gap_questions": [],
         "gap_answers": {},
+        "ephemeral_gap_notes": [],
         "gap_model": "",
         "tailor_result": None,
         "edited_resume_md": "",
@@ -1173,10 +1197,10 @@ def _reset_agent_flow():
     for k in [
         "company_name", "source_url", "jd_text", "user_focus", "jd_profile", "intel_result",
         "selection_result", "selection_model", "selected_ids", "user_interests", "gap_questions", "gap_answers",
-        "gap_model", "tailor_result", "edited_resume_md", "v1_resume_md", "v2_resume_md",
+        "ephemeral_gap_notes", "gap_model", "tailor_result", "edited_resume_md", "v1_resume_md", "v2_resume_md",
         "refine_meta", "critique_result", "ab_result", "pdf_result", "last_saved_md_path",
     ]:
-        if k in {"selected_ids", "gap_questions"}:
+        if k in {"selected_ids", "gap_questions", "ephemeral_gap_notes"}:
             st.session_state[k] = []
         elif k in {"jd_profile", "gap_answers"}:
             st.session_state[k] = {}
@@ -1555,6 +1579,13 @@ if st.session_state["view_mode"] == "agent":
                 )
                 st.caption("已按「1. 正式实习 / 2. 项目与科研 / 3. 个人实践经历」三类清晰分层（默认保底留 2 段实习 + 高相关项目与实践共 6 条，可自由增删）。")
 
+                # 0 成本投前硬门槛预检（届别 / 学历 / 最短实习时长），花钱生成前提前告警！
+                _edu_cards_pre = [c for c in cards if c["meta"].get("category") == "education"]
+                _elig_warns = check_jd_eligibility(st.session_state["jd_text"], _edu_cards_pre, user_profile)
+                if _elig_warns:
+                    warn_lines = [f"- **{w['title']}**：{w['detail']}" for w in _elig_warns]
+                    st.warning("⚠️ **岗位硬门槛预检预警（生成简历前建议先确认资格）**\n\n" + "\n".join(warn_lines))
+
                 col_sel, col_gap = st.columns([1.28, 1], gap="large")
                 with col_sel:
                     st.markdown("**1. 经历分层建议**（三类独立分区展示，最终决定权归你）")
@@ -1779,8 +1810,17 @@ if st.session_state["view_mode"] == "agent":
                     f'<div class="status-bar status-warn"><strong>反幻觉拦截提醒（{audit["hallucination_count"]} 处）</strong> · '
                     f'脑补数字: {audit.get("hallucinated_numbers", [])} · '
                     f'虚构技能: {audit.get("hallucinated_skills", [])} · '
-                    f'未授权到岗/现居承诺: {audit.get("hallucinated_claims", [])}</div>',
+                    f'未授权承诺/无依据声明: {audit.get("hallucinated_claims", [])}</div>',
                     unsafe_allow_html=True,
+                )
+
+            _cres_cur = st.session_state.get("critique_result") or {}
+            _ab_cur = st.session_state.get("ab_result") or {}
+            if (_cres_cur and not _cres_cur.get("is_true_cross_vendor", True)) or (_ab_cur and not _ab_cur.get("is_true_cross_vendor", True)):
+                _fb_model = (_cres_cur.get("stats") or {}).get("model") or judge_m_name
+                st.warning(
+                    f"⚠️ **评审降级诚实提示**：独立裁判触发容灾回退至同源模型（`{_fb_model}`），"
+                    "当前并非真正的跨厂商异构盲测，评分与胜负结论仅供参考。"
                 )
 
             if not st.session_state["refine_done"]:
@@ -1826,6 +1866,7 @@ if st.session_state["view_mode"] == "agent":
                                         "approved": approved,
                                         "selected_ids": list(st.session_state["selected_ids"]),
                                         "user_interests": st.session_state.get("user_interests", ""),
+                                        "ephemeral_gap_notes": list(st.session_state.get("ephemeral_gap_notes") or []),
                                         "v1_resume_md": st.session_state["v1_resume_md"],
                                         "vault_dir": vault_dir,
                                         "out_dir": out_dir,
@@ -1847,7 +1888,8 @@ if st.session_state["view_mode"] == "agent":
                                 ab = st.session_state["ab_result"]
                                 st.divider()
                                 winner_lbl = {"tailored": "定制版胜出", "original": "原版胜出", "tie": "持平"}.get(ab["winner"], ab["winner"])
-                                st.markdown(f"**匿名 A/B 盲测：{winner_lbl}**")
+                                _ab_tag = "跨模型匿名 A/B 盲测" if ab.get("is_true_cross_vendor", True) else "同源回退 A/B 对比（非跨模型，仅供参考）"
+                                st.markdown(f"**{_ab_tag}：{winner_lbl}**")
                                 st.caption(
                                     f"原版（{_fmt_ab_scores(ab.get('scores_original'))}） vs "
                                     f"定制版（{_fmt_ab_scores(ab.get('scores_tailored'))}）"
@@ -2029,17 +2071,18 @@ if st.session_state["view_mode"] == "agent":
                     if _live_interest_txt
                     else []
                 )
+                _live_ephemeral_cards = _build_ephemeral_gap_cards(st.session_state.get("ephemeral_gap_notes") or [])
                 _live_source_cards = (
                     [
                         c for c in cards
                         if c["meta"]["id"] in _live_sel_ids or c["meta"].get("category") in ("education", "domain_profile")
                     ]
                     or list(cards)
-                ) + _live_interest_cards
+                ) + _live_interest_cards + _live_ephemeral_cards
                 _live_audit = verify_anti_hallucination(
                     st.session_state["edited_resume_md"],
                     _live_source_cards,
-                    all_vault_cards=list(cards) + _live_interest_cards,
+                    all_vault_cards=list(cards) + _live_interest_cards + _live_ephemeral_cards,
                 )
                 _export_locked = not _live_audit["zero_hallucination_pass"]
                 _override_export = False

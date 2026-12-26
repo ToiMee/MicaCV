@@ -24,6 +24,94 @@ METRIC_EXTRACT_RE = re.compile(
 )
 
 
+def check_jd_eligibility(
+    jd_text: str,
+    education_cards: list[dict],
+    user_profile: dict | None = None,
+) -> list[dict]:
+    """
+    0 成本确定性岗位硬门槛预检（在花钱生成简历前提前提示，不阻塞用户最终决定）：
+    1. 毕业届别（如 JD 要求 2027 届在读 / 2026 届应届 vs 候选人教育卡片毕业年份）；
+    2. 最低学历门槛（如 JD 要求博士 / 硕士及以上 vs 候选人最高学历）；
+    3. 最短实习时长（如 JD 要求连续实习 6 个月以上 vs 个人资料可实习时长）。
+    """
+    warnings: list[dict] = []
+    jd = jd_text or ""
+    edu_text = "\n".join(
+        f"{c['meta'].get('title', '')} {c['meta'].get('period', '')} {c.get('body', '')}"
+        for c in (education_cards or [])
+    )
+
+    # 1. 毕业届别核验
+    jd_cohorts: set[int] = set()
+    for m in re.finditer(r"(202[5-9])\s*(?:届|年(?:全日制)?(?:应届|毕业))|(?:class\s+of\s+)(202[5-9])", jd, re.IGNORECASE):
+        yr = int(m.group(1) or m.group(2))
+        jd_cohorts.add(yr)
+    # 兼容 "26届" / "27届" 简写
+    for m in re.finditer(r"(?<!\d)(2[5-9])\s*届", jd):
+        jd_cohorts.add(2000 + int(m.group(1)))
+
+    cand_grad_years: list[int] = []
+    for c in (education_cards or []):
+        period_str = str(c["meta"].get("period", "")) + " " + str(c.get("body", ""))
+        # 取每段学历起止时间的结束年份（如 2026.09–2027.12 -> 2027，或 2025.09–2026.11 -> 2026）
+        range_matches = re.findall(r"(20\d{2})(?:\.\d{1,2})?\s*[-–—至到]\s*(20\d{2})(?:\.\d{1,2})?", period_str)
+        if range_matches:
+            cand_grad_years.append(max(int(end_y) for _, end_y in range_matches))
+        else:
+            yrs = [int(y) for y in re.findall(r"20\d{2}", period_str)]
+            if yrs:
+                cand_grad_years.append(max(yrs))
+
+    if jd_cohorts and cand_grad_years:
+        highest_grad = max(cand_grad_years)
+        # 若 JD 明确限定届别且候选人最高学历毕业年份不在要求集合内，提前预警
+        if highest_grad not in jd_cohorts:
+            req_str = " / ".join(f"{y}届" for y in sorted(jd_cohorts))
+            all_str = "、".join(f"{y}" for y in sorted(set(cand_grad_years)))
+            warnings.append({
+                "type": "graduation_cohort",
+                "severity": "high",
+                "title": "毕业届别可能不匹配",
+                "detail": f"JD 提及届别要求为【{req_str}】，而你事实库中最高学历预计毕业年份为 **{highest_grad}**（全部学历结束年份：{all_str}）。建议先核实是否接受当前届别，再决定是否花钱生成简历。",
+            })
+
+    # 2. 学历门槛核验
+    has_phd = bool(re.search(r"博士|Ph\.?D|Doctor", edu_text, re.IGNORECASE))
+    has_master = has_phd or bool(re.search(r"硕士|研究生|MSc|M\.S\.|Master|MBA|MPhil", edu_text, re.IGNORECASE))
+    if re.search(r"(?:博士(?:学历|研究生|在读|及以上)|Ph\.?D\s+required)", jd, re.IGNORECASE) and not has_phd:
+        warnings.append({
+            "type": "degree",
+            "severity": "high",
+            "title": "学历门槛预警（要求博士）",
+            "detail": "JD 明确要求博士学历/在读，事实库中暂未检测到博士教育经历，建议确认是否放宽至硕士。",
+        })
+    elif re.search(r"(?:硕士及以上|研究生及以上|Master'?s?\s+(?:degree\s+)?required)", jd, re.IGNORECASE) and not has_master:
+        warnings.append({
+            "type": "degree",
+            "severity": "high",
+            "title": "学历门槛预警（要求硕士及以上）",
+            "detail": "JD 要求硕士及以上学历，事实库中暂未检测到硕士教育经历。",
+        })
+
+    # 3. 实习时长硬门槛核验（若个人资料填了可实习时长）
+    prof = user_profile or {}
+    dur_str = str(prof.get("duration") or "")
+    jd_min_months_m = re.search(r"(?:至少|不少于|连续实习|实习满)\s*(\d+)\s*个月", jd)
+    if jd_min_months_m and dur_str:
+        req_m = int(jd_min_months_m.group(1))
+        cand_ms = [int(x) for x in re.findall(r"\d+", dur_str)]
+        if cand_ms and max(cand_ms) < req_m:
+            warnings.append({
+                "type": "duration",
+                "severity": "medium",
+                "title": "可实习时长低于 JD 要求",
+                "detail": f"JD 要求至少实习 {req_m} 个月，你的个人资料当前填写为「{dur_str}」，请核实能否满足出勤时长。",
+            })
+
+    return warnings
+
+
 def auto_classify_jd(jd_text: str, provider: str = "gemini-lite") -> tuple[dict, dict]:
     """根据粘贴进来的 JD 自动定岗（职能骨架 role_key × 垂直行业语境 domain_focus）。"""
     prompt = f"""请快速分析下方岗位 JD，自动判定它的「通用职能骨架」和「垂直行业/业务语境」。只输出合法 JSON 对象：

@@ -195,9 +195,12 @@ def score_and_tier_experiences(
     for item in ranked:
         item["selected"] = False
 
+    # 正式实习（internship）：仅从非 skip 且未命中 not_for 的候选中保底勾选前 2 段，绝不强行勾入已判为 skip 的无关实习
     eligible_interns = [
         x for x in ranked
-        if x["category"] == "internship" and "[命中已记住偏好" not in x["reason"]
+        if x["category"] == "internship"
+        and x.get("tier") != "skip"
+        and "[命中已记住偏好" not in x["reason"]
     ]
     # 非正式实习的项目/实践/校园经历：绝不为了凑满 6 条而强行拉入 skip 或非强相关的校园杂活干扰经历！
     eligible_non_interns = [

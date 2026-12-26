@@ -14,11 +14,23 @@ from datetime import datetime
 from src.llm_client import call_llm
 
 
+def _base_vendor(provider_name: str | None) -> str:
+    p = (provider_name or "").strip().lower()
+    if p.startswith("gemini"):
+        return "gemini"
+    if p.startswith("deepseek"):
+        return "deepseek"
+    if p.startswith("openai"):
+        return "openai"
+    return p
+
+
 def critique_resume(
     resume_body_md: str,
     jd_text: str,
     judge_provider: str = "gemini",
     job_type: str = "intern",
+    generator_provider: str | None = None,
 ) -> dict:
     """
     毒舌双视角诊断（Cross-Model Judge）：
@@ -78,7 +90,21 @@ def critique_resume(
         raise ValueError(f"Critique Judge 未输出合法 JSON：\n{res['text'][:400]}")
     data = json.loads(match.group())
     stats = {k: v for k, v in res.items() if k != "text"}
-    return {"critique": data, "stats": stats}
+    actual_judge = stats.get("provider", judge_provider)
+    fallback_used = bool(stats.get("fallback_used", False))
+    is_cross = (
+        _base_vendor(actual_judge) != _base_vendor(generator_provider)
+        if generator_provider
+        else not fallback_used
+    )
+    return {
+        "critique": data,
+        "requested_judge_provider": judge_provider,
+        "actual_judge_provider": actual_judge,
+        "judge_fallback_used": fallback_used,
+        "is_true_cross_vendor": is_cross,
+        "stats": stats,
+    }
 
 
 def pairwise_ab_eval(
@@ -88,6 +114,7 @@ def pairwise_ab_eval(
     judge_provider: str = "gemini",
     seed: int | None = None,
     job_type: str = "intern",
+    generator_provider: str | None = None,
 ) -> dict:
     """
     匿名成对 A/B 盲测（去位置偏见）：
@@ -146,11 +173,22 @@ def pairwise_ab_eval(
     scores_original = raw["scores_B"] if tailored_is_a else raw["scores_A"]
 
     stats = {k: v for k, v in res.items() if k != "text"}
+    actual_judge = stats.get("provider", judge_provider)
+    fallback_used = bool(stats.get("fallback_used", False))
+    is_cross = (
+        _base_vendor(actual_judge) != _base_vendor(generator_provider)
+        if generator_provider
+        else not fallback_used
+    )
     return {
         "winner": mapped_winner,
         "blind_mapping": {"A": "tailored" if tailored_is_a else "original", "B": "original" if tailored_is_a else "tailored"},
         "scores_original": scores_original,
         "scores_tailored": scores_tailored,
         "decisive_reason": raw.get("decisive_reason", ""),
+        "requested_judge_provider": judge_provider,
+        "actual_judge_provider": actual_judge,
+        "judge_fallback_used": fallback_used,
+        "is_true_cross_vendor": is_cross,
         "stats": stats,
     }

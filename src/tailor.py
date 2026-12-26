@@ -41,6 +41,81 @@ UNAUTHORIZED_CLAIM_PATTERNS = [
     re.compile(r"(?:可持续|连续实习)\s*\d+\s*个月"),
 ]
 
+# 无依据行业兴趣/热爱编造模式（当事实库与兴趣栏均未提供该领域依据时，拦截模型擅自编造“对XX有真实兴趣”）
+UNGROUNDED_INTEREST_PATTERNS = [
+    re.compile(r"对([\u4e00-\u9fa5A-Za-z0-9+＋/、]{2,16}?)(?:有真实兴趣|有浓厚兴趣|有深入兴趣|抱有极大热情|充满热情|极具热情)"),
+    re.compile(r"长期关注([\u4e00-\u9fa5A-Za-z0-9+＋/、]{2,14})"),
+    re.compile(r"(?:genuine|strong|deep)\s+(?:interest|passion)\s+(?:in|for)\s+([A-Za-z0-9 &/\-]{3,32})", re.IGNORECASE),
+]
+
+_INTEREST_STOP_TOKENS = {"行业", "领域", "方向", "产品", "技术", "工作", "发展", "生态", "体验", "数字", "数字化", "the", "and", "for", "with"}
+
+
+def _topic_supported_in_source(topic: str, source_corpus: str) -> bool:
+    """检查兴趣声明中的核心领域关键词是否至少有一项真实出现在事实库/兴趣栏中。"""
+    src_low = source_corpus.lower()
+    # 拆中文 2 字及以上片段和英文单词
+    en_tokens = [w.lower() for w in re.findall(r"[A-Za-z]{3,}", topic) if w.lower() not in _INTEREST_STOP_TOKENS]
+    for w in en_tokens:
+        if w in src_low:
+            return True
+    zh_chunks = re.findall(r"[\u4e00-\u9fa5]{2,}", topic)
+    zh_bi = []
+    for ch in zh_chunks:
+        cleaned = ch
+        for stp in ("数字化", "行业", "领域", "方向", "产品", "生态", "内容", "融合"):
+            cleaned = cleaned.replace(stp, " ")
+        for seg in cleaned.split():
+            if len(seg) >= 2:
+                for i in range(len(seg) - 1):
+                    bg = seg[i:i + 2]
+                    if bg not in _INTEREST_STOP_TOKENS:
+                        zh_bi.append(bg)
+    if not zh_bi and not en_tokens:
+        return True
+    return any(bg in source_corpus for bg in zh_bi)
+
+
+def _card_corpus_text(card: dict) -> str:
+    m = card["meta"]
+    return "\n".join([
+        str(m.get("title", "")),
+        str(m.get("org", "")),
+        str(m.get("role", "")),
+        str(m.get("period", "")),
+        " ".join(str(x) for x in m.get("verified_skills", [])),
+        " ".join(str(x) for x in m.get("verified_metrics", [])),
+        str(card.get("body", "")),
+    ])
+
+
+def _match_header_card_ids(line: str, source_cards: list[dict]) -> list[str]:
+    """根据 `[溯源: exp_xx]` 标签或标题唯一匹配，将简历条目绑定到对应的原子事实卡片 ID。"""
+    tag_ids = re.findall(r"\[溯源:\s*([^\]]+)\]", line)
+    if tag_ids:
+        out = []
+        for grp in tag_ids:
+            for cid in re.split(r"[,，、\s]+", grp.strip()):
+                if cid:
+                    out.append(cid)
+        return out
+    plain = re.sub(r"[*#`]", "", line).strip()
+    if not plain or plain.startswith("-"):
+        return []
+    head_left = re.split(r"[|｜]", plain)[0].strip().lower()
+    if len(head_left) < 3:
+        return []
+    matched = []
+    for c in source_cards:
+        cid = c["meta"].get("id", "")
+        if c["meta"].get("category") in ("domain_profile", "interests"):
+            continue
+        title_left = re.split(r"[|｜]", str(c["meta"].get("title", "")))[0].strip().lower()
+        if len(title_left) >= 3 and (title_left in head_left or head_left in title_left):
+            matched.append(cid)
+    return matched if len(matched) == 1 else []
+
+
 # 指标单位语义组：防止原库里的 "3%" 误放行简历里编造的 "3天" 或 "3个月"
 UNIT_GROUPS = [
     {"%", "％", "pp", "个百分点", "百分点"},
@@ -121,54 +196,119 @@ def verify_anti_hallucination(
     """
     确定性反幻觉 Diff 校验器（0 大模型调用）：
     仅扫描「纯净定制简历正文」，与唯一事实库逐项比对：
-      1. 脑补数字检测：严格比对本次入选卡片（绝不允许跨卡片乱挪数字或编造数字）；
-      2. 虚构硬技能检测：比对全量事实库卡片（若候选人在事实库其他卡片中真实掌握 Python/SQL 等技能，不误报为虚构）。
+      0. 空文本/异常截断检测（杜绝自动修复返回空简历却判 0 违规）；
+      1. 脑补数字 + 跨卡片错位数字检测（按 `[溯源: exp_xx]` / 条目标题精确绑定到对应卡片，防止把 A 项目数字挪给 B 项目）；
+      2. 虚构硬技能检测（比对全量事实库卡片）；
+      3. 未授权到岗/现居/提前入职承诺 + 无依据行业兴趣声明检测。
     """
     resume_body, _ = _split_resume_and_advisor_notes(tailored_full_md)
 
-    # 1) 数字/指标严格锚定本次入选卡片
+    # 1) 数字/指标严格锚定本次入选卡片，并建立每张卡片独立语料索引（防跨卡片挪数字）
+    card_corpus_map: dict[str, str] = {}
+    shared_supplements: list[str] = []
     source_corpus_parts = []
     for c in source_cards:
-        m = c["meta"]
-        source_corpus_parts.append(str(m.get("title", "")))
-        source_corpus_parts.append(" ".join(str(x) for x in m.get("verified_skills", [])))
-        source_corpus_parts.append(" ".join(str(x) for x in m.get("verified_metrics", [])))
-        source_corpus_parts.append(c["body"])
+        cid = c["meta"].get("id", "")
+        c_txt = _card_corpus_text(c)
+        if cid:
+            card_corpus_map[cid] = c_txt
+        if c["meta"].get("category") in ("domain_profile", "interests") or cid.startswith("ephemeral_"):
+            shared_supplements.append(c_txt)
+        source_corpus_parts.append(c_txt)
     source_corpus = "\n".join(source_corpus_parts)
+    shared_supp_text = "\n".join(shared_supplements)
 
     # 2) 硬技能白名单覆盖全量事实库（避免因某张含 Python 的项目未入选而误杀技能栏）
     skill_cards = all_vault_cards if all_vault_cards else source_cards
-    skill_corpus_parts = []
-    for c in skill_cards:
-        m = c["meta"]
-        skill_corpus_parts.append(str(m.get("title", "")))
-        skill_corpus_parts.append(" ".join(str(x) for x in m.get("verified_skills", [])))
-        skill_corpus_parts.append(c["body"])
+    skill_corpus_parts = [_card_corpus_text(c) for c in skill_cards]
     source_lower = "\n".join(skill_corpus_parts).lower()
 
-    # 1. 检测脑补数字（数字 + 语义单位联合比对，杜绝原库 3% 误放行编造的 3天 / 6个佛龛误放行 6个月）
-    hallucinated_numbers = []
     # 剔除 Markdown 溯源注释/链接干扰（含无协议前缀的 github.com/...）
     clean_body = re.sub(r"\[溯源:[^\]]+\]", "", resume_body)
     clean_body = re.sub(r"https?://\S+", "", clean_body)
     clean_body = re.sub(r"(?:www\.)?github\.com/\S+", "", clean_body, flags=re.IGNORECASE)
-    for m in METRIC_NUM_PATTERN.finditer(clean_body):
-        token = m.group().strip()
-        num_m = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", token)
-        num_core = num_m.group()
-        num_plain = num_core.replace(",", "")
-        unit_part = token.replace(num_core, "").strip()
-        # 跳过纯年份数字（2018-2030）以及 "0到1" / "0-1" 常见产品惯用表达
-        if num_plain.isdigit() and 2018 <= int(num_plain) <= 2030:
+
+    hallucinated_numbers: list[str] = []
+    hallucinated_skills: list[str] = []
+    hallucinated_claims: list[str] = []
+
+    # 0. 空正文或异常截断拦截（P0 防线：绝不把空文本判为 0 违规通过！）
+    if len(clean_body.strip()) < 80:
+        hallucinated_claims.append("简历正文为空或异常截断")
+        return {
+            "zero_hallucination_pass": False,
+            "empty_or_truncated": True,
+            "hallucination_count": 1,
+            "hallucinated_numbers": [],
+            "hallucinated_skills": [],
+            "hallucinated_claims": hallucinated_claims,
+        }
+
+    # 1. 检测脑补数字 & 跨卡片错位数字（逐行按卡片归属校验）
+    current_entry_cids: list[str] = []
+    in_summary_section = False
+    for raw_ln in resume_body.splitlines():
+        st_ln = raw_ln.strip()
+        if not st_ln:
             continue
-        if token in {"1个", "1名"} and "0" in clean_body[max(0, m.start() - 5):m.end() + 5]:
+        if st_ln.startswith("##"):
+            current_entry_cids = []
+            in_summary_section = bool(re.search(r"个人简介|profile|summary|技能|skills", st_ln, re.IGNORECASE))
             continue
-        if not _unit_compatible_in_source(num_core, unit_part, source_corpus):
-            if token not in hallucinated_numbers:
-                hallucinated_numbers.append(token)
+
+        is_bullet = bool(re.match(r"^[-*+]\s+", st_ln))
+        is_entry_header = (not is_bullet) and (st_ln.startswith("**") or st_ln.startswith("###"))
+        if in_summary_section:
+            active_cids = []
+        else:
+            # 仅在条目标题行通过标题或溯源匹配卡片；在普通要点行只认显式 [溯源: ...] 标签，否则沿用当前条目标题的卡片归属
+            if is_entry_header:
+                current_entry_cids = _match_header_card_ids(st_ln, source_cards)
+                active_cids = current_entry_cids
+            else:
+                explicit_tags = re.findall(r"\[溯源:\s*([^\]]+)\]", st_ln)
+                if explicit_tags:
+                    active_cids = [
+                        cid
+                        for grp in explicit_tags
+                        for cid in re.split(r"[,，、\s]+", grp.strip())
+                        if cid
+                    ]
+                else:
+                    active_cids = current_entry_cids
+
+        # 若该行已明确归属到某张/某几张卡片，仅以对应卡片语料（+共享临时补充）作为校验库，严禁跨项目挪数字！
+        valid_cids = [cid for cid in active_cids if cid in card_corpus_map]
+        if valid_cids:
+            line_corpus = "\n".join([card_corpus_map[cid] for cid in valid_cids] + ([shared_supp_text] if shared_supp_text else []))
+        else:
+            line_corpus = source_corpus
+
+        clean_ln = re.sub(r"\[溯源:[^\]]+\]", "", st_ln)
+        clean_ln = re.sub(r"https?://\S+", "", clean_ln)
+        clean_ln = re.sub(r"(?:www\.)?github\.com/\S+", "", clean_ln, flags=re.IGNORECASE)
+
+        for m in METRIC_NUM_PATTERN.finditer(clean_ln):
+            token = m.group().strip()
+            num_m = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", token)
+            num_core = num_m.group()
+            num_plain = num_core.replace(",", "")
+            unit_part = token.replace(num_core, "").strip()
+            # 跳过纯年份数字（2018-2030）以及 "0到1" / "0-1" 常见产品惯用表达
+            if num_plain.isdigit() and 2018 <= int(num_plain) <= 2030:
+                continue
+            if token in {"1个", "1名"} and "0" in clean_ln[max(0, m.start() - 5):m.end() + 5]:
+                continue
+            if not _unit_compatible_in_source(num_core, unit_part, line_corpus):
+                # 区分“完全虚构”与“跨卡片挪用”，清晰告知修复器与用户
+                if valid_cids and _unit_compatible_in_source(num_core, unit_part, source_corpus):
+                    label = f"{token}(跨经历错位:{','.join(valid_cids)})"
+                else:
+                    label = token
+                if label not in hallucinated_numbers:
+                    hallucinated_numbers.append(label)
 
     # 2. 检测虚构硬技能（词典中出现在正文但未出现在全量事实库的技能词）
-    hallucinated_skills = []
     body_lower = clean_body.lower()
     for skill in HARD_SKILL_LEXICON:
         sk_lower = skill.lower()
@@ -185,16 +325,26 @@ def verify_anti_hallucination(
             hallucinated_skills.append(skill)
 
     # 3. 检测未授权到岗/现居地/提前入职承诺（严防 V2 为了迎合 HR 批评擅自编造“现居深圳/随时到岗/每周3天/可提前入职”）
-    hallucinated_claims = []
     for pat in UNAUTHORIZED_CLAIM_PATTERNS:
         for cm in pat.finditer(clean_body):
             phrase = cm.group(0).strip()
             if phrase not in source_corpus and phrase not in hallucinated_claims:
                 hallucinated_claims.append(phrase)
 
+    # 4. 检测无依据行业兴趣/热爱编造（当事实库与兴趣栏均未出现对应领域证据时拦截）
+    full_evidence_for_interest = source_corpus + "\n" + "\n".join(skill_corpus_parts)
+    for pat in UNGROUNDED_INTEREST_PATTERNS:
+        for im in pat.finditer(clean_body):
+            phrase = im.group(0).strip()
+            topic = im.group(1).strip()
+            if not _topic_supported_in_source(topic, full_evidence_for_interest):
+                if phrase not in hallucinated_claims:
+                    hallucinated_claims.append(phrase)
+
     total_violations = len(hallucinated_numbers) + len(hallucinated_skills) + len(hallucinated_claims)
     return {
         "zero_hallucination_pass": total_violations == 0,
+        "empty_or_truncated": False,
         "hallucination_count": total_violations,
         "hallucinated_numbers": hallucinated_numbers,
         "hallucinated_skills": hallucinated_skills,
@@ -257,8 +407,12 @@ def _auto_repair_hard_hallucinations(
         )
         repair_stats.append({k: v for k, v in r.items() if k != "text"})
         cand_body = _split_resume_and_advisor_notes(r["text"])[0].strip()
+        # P0 护栏：绝不采纳空文本或异常腰斩（<原长 50% 且 <80 字）的修复输出！
+        min_acceptable_len = max(80, int(len(cur_body.strip()) * 0.5))
+        if len(cand_body) < min_acceptable_len:
+            continue
         cand_guard = verify_anti_hallucination(cand_body, source_cards, all_vault_cards=all_vault_cards)
-        if cand_guard["hallucination_count"] <= cur_guard["hallucination_count"]:
+        if not cand_guard.get("empty_or_truncated") and cand_guard["hallucination_count"] <= cur_guard["hallucination_count"]:
             cur_body = cand_body
             cur_guard = cand_guard
         if cur_guard["zero_hallucination_pass"]:
@@ -268,13 +422,14 @@ def _auto_repair_hard_hallucinations(
 
 
 def _merge_llm_stats(base_stats: dict, extra_stats: list[dict]) -> dict:
-    """合并主生成与自动自愈轮次的 token / 耗时 / 成本，确保评测账单 100% 透明真实。"""
+    """合并主生成与自动自愈轮次的 token / 耗时 / 成本（对齐 llm_client.py 真实字段名），确保账单 100% 透明准确。"""
     merged = dict(base_stats)
     merged["repair_rounds"] = len(extra_stats)
     for st in extra_stats:
-        merged["input_tokens"] = merged.get("input_tokens", 0) + st.get("input_tokens", 0)
-        merged["output_tokens"] = merged.get("output_tokens", 0) + st.get("output_tokens", 0)
-        merged["latency_s"] = round(merged.get("latency_s", 0.0) + st.get("latency_s", 0.0), 3)
+        merged["prompt_tokens"] = merged.get("prompt_tokens", 0) + st.get("prompt_tokens", 0)
+        merged["completion_tokens"] = merged.get("completion_tokens", 0) + st.get("completion_tokens", 0)
+        merged["total_tokens"] = merged.get("total_tokens", 0) + st.get("total_tokens", 0)
+        merged["latency_sec"] = round(merged.get("latency_sec", 0.0) + st.get("latency_sec", 0.0), 2)
         merged["cost_usd"] = round(merged.get("cost_usd", 0.0) + st.get("cost_usd", 0.0), 6)
     return merged
 
@@ -351,7 +506,7 @@ def tailor_resume_md(
 - **第一部分：纯净定制简历正文（Markdown）**，严格遵守以下**黄金模块顺序**（绝不乱改顺序，绝不把大块作品集塞到最顶部，绝不写「本人专业不对口」类自我减分说明，正文绝不出现 `[待补充]`）：
   1. **`## 个人简介`（英文版用 `## Profile` — 必须是 1 段极简连贯的纯文本短段落，绝对禁止分点 `-`/`•`，绝对禁止出现「岗位匹配能力：」「行业经验：」「AI 实践与成果：」等小标题！）**：
      - **中文严格控制在 75–105 字以内（A4 纸面严格 2 行内）**，英文 **40–55 词以内（2 行内）**；
-     - 用 2–3 句极简干练的话自然融合三要素（① 与目标岗最贴合的核心能力；② 对目标行业的真实体验/习惯，事实库没写绝不编造；③ 用 AI 开发/验证产品的具体事实，严禁只写“熟练使用 AI”）。
+     - 用 2–3 句极简干练的话自然融合三要素（① 与目标岗最贴合的核心能力；② 对目标行业的真实体验/习惯——**如果事实库与兴趣栏均未提供该行业兴趣证据，直接省略此要素，只写①和③，绝对禁止强行编造「对XX行业有真实兴趣」「长期关注XX」等空洞讨好句！**；③ 用 AI 开发/验证产品的具体事实，严禁只写“熟练使用 AI”）。
      - 风格示例（仅学精炼节奏，内容必须100%忠于事实库）：`港大硕士在读，具备跨境电商、内容运营与数据分析经验；长期关注港台游戏社区与用户评论，善于从反馈中优化内容；独立用 AI 开发并评测开源求职 Agent 与对话插件，具备完整产品迭代能力。`
   2. **`## 教育背景`（英文版 `## Education`）**：在校生/应届生固定紧跟个人简介排第 2；日期直接写 `2026.09–2027.12`（**严禁写「预计」「预计毕业」**），不写「中外合作」；**必须保留各校具体专业与学位名称**（如事实库中的理学学士 / 管理学学士），每段学历正文紧凑控制在 1 行（含专业学位 + 总 GPA/均分 + 3–4 门相关课程名，**严禁单科分数**）。
   3. **实习经历与项目经历（分开呈现、全量保留）**：当同时入选了正式实习（`internship`）与项目实践（`project`）时，**必须分成 `## 项目与实践经历` 和 `## 实习经历` 两个清晰模块**（英文 `## Projects & Practice` 与 `## Internship Experience`），谁与目标 JD 更强相关就把哪个模块放前面，确保正式实习不被项目淹没、也不会被遗漏！每段标题行（`**名称｜角色** | 时间`）与下方 `- ` 要点之间务必空一行。

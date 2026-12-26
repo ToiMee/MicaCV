@@ -21,6 +21,40 @@ FACTUAL_CLAIM_PATTERN = re.compile(
 URL_PATTERN = re.compile(r"https?://[^\s\)\]>\"']+")
 YEAR_PATTERN = re.compile(r"\b20\d{2}\b")
 FLAG_TAG = " **[⚠️待核验:缺来源或年份]**"
+FAKE_URL_TAG = " **[⚠️待核验:链接未命中真实检索结果]**"
+
+
+def _normalize_url(u: str) -> str:
+    """规范化 URL（去尾部标点/斜杠/锚点），用于核对引用链接是否真实来自本次检索返回。"""
+    u = u.strip().rstrip(".,;:)）]》>\"'")
+    u = u.split("#", 1)[0].rstrip("/")
+    return u.lower()
+
+
+def _extract_allowed_urls(evidence: dict) -> set[str]:
+    urls: set[str] = set()
+    for layer_data in (evidence or {}).values():
+        if isinstance(layer_data, dict):
+            for item in layer_data.get("results", []) or []:
+                u = item.get("url", "")
+                if u:
+                    urls.add(_normalize_url(u))
+    return urls
+
+
+def _url_in_allowed(raw_url: str, allowed_urls: set[str]) -> bool:
+    nu = _normalize_url(raw_url)
+    if not nu:
+        return False
+    if nu in allowed_urls:
+        return True
+    # 兼容检索结果返回带 query 参数而模型引用去除了追踪参数的同一篇文章
+    base_nu = nu.split("?", 1)[0].rstrip("/")
+    for au in allowed_urls:
+        base_au = au.split("?", 1)[0].rstrip("/")
+        if base_nu == base_au:
+            return True
+    return False
 
 # 确定性信任声明横幅（由代码硬注入每份情报顶部，绝不依赖大模型概率输出）
 INTEL_DISCLAIMER_BANNER = (
@@ -131,16 +165,18 @@ def plan_jd_research(jd_text: str, user_focus: str = "", provider: str = "gemini
     return plan, stats
 
 
-def verify_intel_citations(report_text: str) -> dict:
+def verify_intel_citations(report_text: str, allowed_urls: set[str] | None = None) -> dict:
     """
     阶段 2D（确定性规则校验器，0 LLM 调用）：
     1. 核查报告中的具体事实/数据声明是否同时包含来源 URL 和年份；
-    2. 检查是否对 L3 未知/涉密项目做了诚实披露标记。
+    2. 若传入本次检索真实返回的 `allowed_urls`，严格核验链接是否真实出自检索结果，拦截“格式正确但凭空捏造的假 URL”；
+    3. 检查是否对 L3 未知/涉密项目做了诚实披露标记。
     """
     checked_lines = []
     total_claims = 0
     verified_claims = 0
     flagged_claims = []
+    fabricated_urls = []
 
     in_questions_section = False
     for line in report_text.splitlines():
@@ -156,16 +192,34 @@ def verify_intel_citations(report_text: str) -> dict:
             checked_lines.append(line)
             continue
 
+        found_urls = URL_PATTERN.findall(stripped)
         if FACTUAL_CLAIM_PATTERN.search(stripped):
             total_claims += 1
-            has_url = bool(URL_PATTERN.search(stripped))
             has_year = bool(YEAR_PATTERN.search(stripped))
-            if has_url and has_year:
-                verified_claims += 1
-                checked_lines.append(line)
-            else:
+            if not found_urls or not has_year:
                 flagged_claims.append(stripped)
                 checked_lines.append(line + FLAG_TAG)
+            elif allowed_urls is not None:
+                valid_urls = [u for u in found_urls if _url_in_allowed(u, allowed_urls)]
+                bad_urls = [u for u in found_urls if u not in valid_urls]
+                if valid_urls:
+                    verified_claims += 1
+                    checked_lines.append(line)
+                else:
+                    fabricated_urls.extend(_normalize_url(u) for u in bad_urls)
+                    flagged_claims.append(stripped)
+                    checked_lines.append(line + FAKE_URL_TAG)
+            else:
+                verified_claims += 1
+                checked_lines.append(line)
+        elif found_urls and allowed_urls is not None:
+            bad_urls = [u for u in found_urls if not _url_in_allowed(u, allowed_urls)]
+            if bad_urls:
+                fabricated_urls.extend(_normalize_url(u) for u in bad_urls)
+                flagged_claims.append(stripped)
+                checked_lines.append(line + FAKE_URL_TAG)
+            else:
+                checked_lines.append(line)
         else:
             checked_lines.append(line)
 
@@ -177,6 +231,7 @@ def verify_intel_citations(report_text: str) -> dict:
         "verifiability_rate_pct": rate,
         "has_l3_honest_disclosure": has_l3_honest_disclosure,
         "flagged_claims": flagged_claims,
+        "fabricated_urls": fabricated_urls,
         "checked_report": "\n".join(checked_lines),
     }
 
@@ -246,8 +301,9 @@ def run_company_research(
     )
     s_stats = {k: v for k, v in s_res.items() if k != "text"}
 
-    # 4. 确定性规则核验
-    audit = verify_intel_citations(s_res["text"])
+    # 4. 确定性规则核验（对照本次真实检索返回的 URL 白名单，拦截格式正确但捏造的假网址）
+    allowed_urls = _extract_allowed_urls(evidence)
+    audit = verify_intel_citations(s_res["text"], allowed_urls=allowed_urls)
 
     total_cost = round(p_stats["cost_usd"] + s_stats["cost_usd"], 6)
     total_tokens = p_stats["total_tokens"] + s_stats["total_tokens"]
