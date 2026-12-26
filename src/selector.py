@@ -261,13 +261,16 @@ def score_and_tier_experiences(
             eligible_interns[1]["selected"] = True
             picked_ids.add(eligible_interns[1]["id"])
 
-    # Step B: 纳入全部 strong 强相关项目/实践（总数不超过 5 段）
-    for it in eligible_non_interns:
+    # Step B: 纳入全部 strong 强相关经历（包含第 3 段及以上 strong 实习与全部 strong 项目/实践，按高分排序，总数不超过 5 段）
+    strong_pool = sorted(
+        [it for it in (eligible_interns + eligible_non_interns) if it.get("tier") == "strong" and it["id"] not in picked_ids],
+        key=lambda x: -x["effective_score"],
+    )
+    for it in strong_pool:
         if len(picked_ids) >= max_auto_cards:
             break
-        if it.get("tier") == "strong":
-            it["selected"] = True
-            picked_ids.add(it["id"])
+        it["selected"] = True
+        picked_ids.add(it["id"])
 
     # Step C: 若已入选数量仍不足 4 段，从 borderline 非实习（再及剩余实习）中按高分补足至 4 段即止，绝不硬凑 6 段！
     for it in eligible_non_interns:

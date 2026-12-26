@@ -52,7 +52,7 @@ UNGROUNDED_INTEREST_PATTERNS = [
 SIMULATION_ACTUAL_CLAIM_RE = re.compile(r"(实际覆盖|已覆盖|真实覆盖|成功覆盖|落地覆盖|实际服务|已服务)")
 SIMULATION_QUALIFIER_RE = re.compile(r"(模拟|仿真|测算|预估|假设|沙盘|理论)")
 OWNERSHIP_ESCALATION_RE = re.compile(r"(独立运营|独立负责全盘|独自操盘|独立主导全流程|全权负责|一人独立完成)")
-SOURCE_COLLAB_MARKER_RE = re.compile(r"(在他人带领下|在导师指导下|协助|辅助|小组分工|组内负责|共同完成|配合|参与[^。\n]{0,20}运营)")
+SOURCE_COLLAB_MARKER_RE = re.compile(r"(在他人带领下|在导师指导下|协助|辅助|小组分工|组内负责|共同完成|配合|参与[^。\n]{0,36}运营)")
 
 # V2.0 无依据 JD 方法论热词拦截（防止模型把 JD 原文里候选人未实际做过的方法论黑话硬抄进 Profile 或正文）
 UNGROUNDED_METHOD_BUZZWORDS = [
@@ -381,6 +381,27 @@ def verify_anti_hallucination(
                 msg = f"职责夸大(原库为协作/带领下参与，不可写成{own_claim.group(1)}:{','.join(valid_cids)})"
                 if msg not in hallucinated_claims:
                     hallucinated_claims.append(msg)
+        else:
+            # 个人简介区同样拦截将“参与运营/协助”的某卡片夸大为“独立运营该业务”
+            for own_m in OWNERSHIP_ESCALATION_RE.finditer(clean_ln):
+                window_after = clean_ln[own_m.start(): min(len(clean_ln), own_m.end() + 24)].lower()
+                for c in source_cards:
+                    cid = c["meta"].get("id", "")
+                    if cid not in card_corpus_map or c["meta"].get("category") in ("education", "domain_profile", "interests"):
+                        continue
+                    c_corpus = card_corpus_map[cid]
+                    if (
+                        SOURCE_COLLAB_MARKER_RE.search(c_corpus)
+                        and own_m.group(1) not in c_corpus
+                        and not re.search(r"独立运营|独立主导|独自操盘|全权负责", c_corpus)
+                    ):
+                        title_left = re.split(r"[|｜（(]", str(c["meta"].get("title", "")))[0].strip().lower()
+                        brands = [b.lower() for b in re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", str(c["meta"].get("title", "")))]
+                        anchors = ([title_left] if len(title_left) >= 4 else []) + brands
+                        if any(a in window_after for a in anchors):
+                            msg = f"职责夸大(简介将协作经历写成{own_m.group(1)}:{cid})"
+                            if msg not in hallucinated_claims:
+                                hallucinated_claims.append(msg)
 
     # 2. 检测虚构硬技能（词典中出现在正文但未出现在全量事实库的技能词）
     body_lower = clean_body.lower()

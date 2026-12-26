@@ -540,6 +540,53 @@ def test_v20_ungrounded_method_buzzword_caught():
     print("PASS: V2.0 #4 ungrounded JD methodology buzzword caught (and grounded passes)")
 
 
+def test_v201_third_strong_internship_selected():
+    fake_cards = [
+        {"file_path": "i1.md", "body": "龙门", "meta": {"id": "int1", "title": "龙门实习", "category": "internship", "org": "A", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+        {"file_path": "i2.md", "body": "考古院", "meta": {"id": "int2", "title": "考古院实习", "category": "internship", "org": "B", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+        {"file_path": "i3.md", "body": "博物馆3场研学", "meta": {"id": "int3", "title": "考古博物馆实习", "category": "internship", "org": "C", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+        {"file_path": "p1.md", "body": "小红书", "meta": {"id": "p1", "title": "小红书内容", "category": "practice", "org": "个人", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+    ]
+    mock_obj = (
+        '{"jd_core_requirements":["文博实践","公众研学","科普内容"],'
+        '"evaluations":['
+        '{"id":"int1","tier":"strong","relevance_score":10,"action_match_score":9,"matched_requirements":["文博实践"],"must_include_evidence":"龙门监测","suggested_order_reason":"强相关"},'
+        '{"id":"int2","tier":"strong","relevance_score":9,"action_match_score":9,"matched_requirements":["文博实践"],"must_include_evidence":"考古GIS","suggested_order_reason":"强相关"},'
+        '{"id":"int3","tier":"strong","relevance_score":8,"action_match_score":8,"matched_requirements":["公众研学"],"must_include_evidence":"3场研学","suggested_order_reason":"直接对应公众研学"},'
+        '{"id":"p1","tier":"strong","relevance_score":8,"action_match_score":8,"matched_requirements":["科普内容"],"must_include_evidence":"历史科普","suggested_order_reason":"强相关"}'
+        ']}'
+    )
+    with patch("src.selector.call_llm", return_value={"text": mock_obj, "model": "mock", "cost_usd": 0.0, "fallback_used": False}):
+        out, _ = selector.score_and_tier_experiences(fake_cards, "文博数字化与公众研学策划", provider="gemini-lite")
+    sel_ids = {c["id"] for c in out["candidates"] if c["selected"]}
+    assert "int3" in sel_ids, f"3rd strong internship must NOT be dropped! Got {sel_ids}"
+    print("PASS: V2.0.1 #1 3rd strong internship preserved")
+
+
+def test_v201_profile_ownership_escalation_caught():
+    collab_tk = {
+        "meta": {
+            "id": "exp_tk_collab",
+            "title": "TikTok Shop 跨境电商运营（北美 / 马来西亚）",
+            "category": "practice",
+            "verified_skills": ["Tabcut"],
+            "verified_metrics": ["58 单", "2,100 美元"],
+        },
+        "body": "- 参与北美及马来西亚 TikTok Shop 跨境店铺日常运营，2 个月成交 58 单、GMV 达 2,100 美元。",
+    }
+    bad_profile_md = (
+        "## 个人简介\n\n"
+        "独立运营北美与马来西亚 TikTok Shop，2 个月成交 58 单、GMV 2,100 美元。\n\n"
+        "## 项目与实践经历\n\n"
+        "**TikTok Shop 跨境电商运营（北美 / 马来西亚）** | 2025.03–2025.06 [溯源: exp_tk_collab]\n\n"
+        "- 参与跨境店铺日常运营，2 个月成交 58 单、GMV 2,100 美元。"
+    )
+    audit = tailor.verify_anti_hallucination(bad_profile_md, [collab_tk])
+    assert not audit["zero_hallucination_pass"], f"Profile ownership escalation missed: {audit}"
+    assert any("职责夸大" in c for c in audit["hallucinated_claims"]), audit
+    print("PASS: V2.0.1 #2 Profile-level ownership escalation caught")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -565,4 +612,6 @@ if __name__ == "__main__":
     test_v20_exemplars_zero_contamination_no_foreign_numbers_or_skills()
     test_v20_rubric_guidance_injects_role_exemplars()
     test_v20_ungrounded_method_buzzword_caught()
-    print("\nALL 24 V2.0 REGRESSION TESTS PASSED!")
+    test_v201_third_strong_internship_selected()
+    test_v201_profile_ownership_escalation_caught()
+    print("\nALL 26 V2.0.1 REGRESSION TESTS PASSED!")
