@@ -54,6 +54,15 @@ SIMULATION_QUALIFIER_RE = re.compile(r"(模拟|仿真|测算|预估|假设|沙�
 OWNERSHIP_ESCALATION_RE = re.compile(r"(独立运营|独立负责全盘|独自操盘|独立主导全流程|全权负责|一人独立完成)")
 SOURCE_COLLAB_MARKER_RE = re.compile(r"(在他人带领下|在导师指导下|协助|辅助|小组分工|组内负责|共同完成|配合|参与[^。\n]{0,20}运营)")
 
+# V2.0 无依据 JD 方法论热词拦截（防止模型把 JD 原文里候选人未实际做过的方法论黑话硬抄进 Profile 或正文）
+UNGROUNDED_METHOD_BUZZWORDS = [
+    "漏斗拆解",
+    "转化漏斗搭建",
+    "全链路增长模型",
+    "A/B实验体系",
+    "归因模型搭建",
+]
+
 _INTEREST_STOP_TOKENS = {"行业", "领域", "方向", "产品", "技术", "工作", "发展", "生态", "体验", "数字", "数字化", "the", "and", "for", "with"}
 
 
@@ -406,6 +415,14 @@ def verify_anti_hallucination(
                 if phrase not in hallucinated_claims:
                     hallucinated_claims.append(phrase)
 
+    # 5. V2.0 检测无依据 JD 方法论热词硬抄（仅当热词出现在正文但全量事实库从未提及该词时拦截）
+    full_ev_low = full_evidence_for_interest.lower()
+    for bw in UNGROUNDED_METHOD_BUZZWORDS:
+        if bw.lower() in body_lower and bw.lower() not in full_ev_low:
+            msg = f"无依据方法论套词({bw})"
+            if msg not in hallucinated_claims:
+                hallucinated_claims.append(msg)
+
     total_violations = len(hallucinated_numbers) + len(hallucinated_skills) + len(hallucinated_claims)
     return {
         "zero_hallucination_pass": total_violations == 0,
@@ -635,6 +652,8 @@ def tailor_resume_md(
         role_key=role_key,
         domain_focus=domain_focus,
         has_direct_internship=has_direct_internship,
+        language=language,
+        include_exemplars=True,
     )
     truth_ledger = _format_cards_as_truth_ledger(all_source_cards)
     evidence_block = _format_evidence_matrix_block(jd_core_requirements, evidence_matrix)
@@ -664,7 +683,8 @@ def tailor_resume_md(
    - **永久禁词规范**：严禁出现「观摩」「中外合作」「网页版」「预计」等字样（协作参与写「协作/协助」而非「观摩」）。
    - **按岗位受众翻译表达视角与语义边界红线（拒绝堆砌黑话与失真夸大）**：
      - 面向管培生、产品、运营、市场、商分等非纯研发岗写 AI/数据项目时，**每段经历必须回答“这段证明了候选人适合目标 JD 的哪项核心能力？”**，突出“发现业务痛点 → 方案取舍与推进 → 可验证业务/效率结果”的解决思路，而非罗列技术架构与模型术语；
-     - **严守职责与模拟边界**：原库写“参与/协助/在他人带领下”时绝不可写成“独立运营/全权负责”；小组合作项目须写明个人分工（如“负责建模与验证”）；原库写“模拟/测算覆盖”时绝不可写成“实际覆盖/已覆盖”；量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
+     - **保高价值结果压缩铁律**：为了控制在 1 页纸或缩短句长时，**只删过程铺垫与冗余虚词，绝对不能砍掉最具业务/决策价值的核心结果**（例如总覆盖人数、总成交额、核心盲区数量或基线降幅）；
+     - **严守职责、模拟与方法论边界**：原库写“参与/协助/在他人带领下”时绝不可写成“独立运营/全权负责”；小组合作项目须写明个人分工（如“负责建模与验证”）；原库写“模拟/测算覆盖”时绝不可写成“实际覆盖/已覆盖”；**严禁把 JD 里候选人原库从未实际做过的方法论黑话（如“漏斗拆解”“A/B实验体系”）生搬硬套进个人简介或正文**；量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
    - 当前求职类型为 **{"实习生岗位（侧重快速上手、执行靠谱度、实操作品与可迁移潜力）" if job_type == "intern" else "正式全职岗位（侧重业务闭环、量化产出与独立负责深度）"}**。
    - 如果事实库中包含 `exp_00_domain_profile`（用户主动采访补充的行业体验/游戏理解等真实积累），请自然融入「个人简介」或对应模块，增强团队贴合度。
 5. {lang_instruction}

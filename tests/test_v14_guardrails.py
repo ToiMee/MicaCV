@@ -469,6 +469,77 @@ def test_v16_ownership_escalation_caught():
     print("PASS: V1.6 #3b ownership escalation caught without false positives on solo cards")
 
 
+def test_v20_exemplar_library_covers_all_roles_bilingually():
+    from src.exemplars import ROLE_EXEMPLARS, get_role_exemplars
+    from src.rubrics import ROLE_RUBRICS
+
+    for rk in ROLE_RUBRICS:
+        assert rk in ROLE_EXEMPLARS, f"Missing role exemplar bucket: {rk}"
+        zh_ex = get_role_exemplars(rk, "ZH")
+        en_ex = get_role_exemplars(rk, "EN")
+        assert len(zh_ex) >= 1 and len(en_ex) >= 1, (rk, len(zh_ex), len(en_ex))
+        for item in zh_ex + en_ex:
+            for field in ("tag", "source", "before", "after", "why_better"):
+                assert str(item.get(field, "")).strip(), f"Empty {field} in {rk}"
+    print("PASS: V2.0 #1 exemplar library covers all 7 roles bilingually")
+
+
+def test_v20_exemplars_zero_contamination_no_foreign_numbers_or_skills():
+    import re
+    from src.exemplars import ROLE_EXEMPLARS
+
+    for rk, lang_map in ROLE_EXEMPLARS.items():
+        for lang, items in lang_map.items():
+            for item in items:
+                sample_text = f"{item['before']}\n{item['after']}"
+                nums = tailor.METRIC_NUM_PATTERN.findall(sample_text)
+                assert nums == [], f"Exemplar {rk}/{lang}/{item['tag']} contains concrete metric {nums} (contamination risk!)"
+                low = sample_text.lower()
+                for sk in tailor.HARD_SKILL_LEXICON:
+                    sk_low = sk.lower()
+                    if re.fullmatch(r"[a-zA-Z0-9\+\-\.\/# ]+", sk):
+                        hit = bool(re.search(rf"(?<![a-zA-Z0-9]){re.escape(sk_low)}(?![a-zA-Z0-9])", low))
+                    else:
+                        hit = sk_low in low
+                    assert not hit, f"Exemplar {rk}/{lang}/{item['tag']} leaks hard skill '{sk}'"
+    print("PASS: V2.0 #2 zero-contamination audit (0 concrete metrics & 0 hard skills in all exemplars)")
+
+
+def test_v20_rubric_guidance_injects_role_exemplars():
+    from src.rubrics import build_rubric_guidance
+
+    zh_guide = build_rubric_guidance(role_key="ba_strategy", language="ZH")
+    assert "V2.0 权威简历微案例库" in zh_guide
+    assert "HKU SAAS" in zh_guide
+    assert "普通写法（避免）" in zh_guide and "高分骨架（学习）" in zh_guide
+
+    en_guide = build_rubric_guidance(role_key="ai_pm", language="EN")
+    assert "IGotAnOffer AI PM" in en_guide
+    assert "Google XYZ" in en_guide
+    print("PASS: V2.0 #3 rubric guidance injects role-matched ZH/EN exemplars")
+
+
+def test_v20_ungrounded_method_buzzword_caught():
+    buzz_md = (
+        "## 个人简介\n\n"
+        "具备跨境电商运营与漏斗拆解经验，2 个月成交 58 单，善于从数据中定位业务优化点。\n\n"
+        "## 项目与实践经历\n\n"
+        "**TikTok Shop 跨境电商运营** | 2025.03–2025.06 [溯源: exp_b_tiktok]\n\n"
+        "- 2 个月成交 58 单、GMV 达 2,100 美元，跟进 2 名合作达人。"
+    )
+    audit_bad = tailor.verify_anti_hallucination(buzz_md, [SAMPLE_CARD_B])
+    assert not audit_bad["zero_hallucination_pass"], audit_bad
+    assert any("漏斗拆解" in c for c in audit_bad["hallucinated_claims"]), audit_bad
+
+    grounded_card = {
+        "meta": dict(SAMPLE_CARD_B["meta"]),
+        "body": SAMPLE_CARD_B["body"] + " 完成商品详情页到下单的漏斗拆解。",
+    }
+    audit_ok = tailor.verify_anti_hallucination(buzz_md, [grounded_card])
+    assert audit_ok["zero_hallucination_pass"], audit_ok
+    print("PASS: V2.0 #4 ungrounded JD methodology buzzword caught (and grounded passes)")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -490,4 +561,8 @@ if __name__ == "__main__":
     test_v16_dynamic_selection_and_evidence_matrix()
     test_v16_simulation_to_actual_distortion_caught()
     test_v16_ownership_escalation_caught()
-    print("\nALL 20 V1.6 REGRESSION TESTS PASSED!")
+    test_v20_exemplar_library_covers_all_roles_bilingually()
+    test_v20_exemplars_zero_contamination_no_foreign_numbers_or_skills()
+    test_v20_rubric_guidance_injects_role_exemplars()
+    test_v20_ungrounded_method_buzzword_caught()
+    print("\nALL 24 V2.0 REGRESSION TESTS PASSED!")

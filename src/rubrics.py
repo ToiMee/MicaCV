@@ -7,6 +7,8 @@ MicaCV | Step 4 双轴标杆简历范式库（职能骨架 Role Rubric × 垂直
    - 非垂直实习：剥离原行业冷门术语，提炼目标岗位看重的可迁移底层动作（绝不虚构业务）。
 """
 
+from src.exemplars import build_exemplar_guidance
+
 ROLE_RUBRICS = {
     "ai_pm": {
         "name": "AI 产品经理 / 互联网产品",
@@ -112,8 +114,10 @@ def build_rubric_guidance(
     role_key: str = "ai_pm",
     domain_focus: str = "",
     has_direct_internship: bool = False,
+    language: str = "ZH",
+    include_exemplars: bool = True,
 ) -> str:
-    """组合「轴 1：职能骨架」×「轴 2：自定义垂直行业语境」+ 跨岗/无实习包装规范。"""
+    """组合「轴 1：职能骨架」×「轴 2：自定义垂直行业语境」+ V2.0 分岗位脱敏微案例对照库。"""
     rubric = ROLE_RUBRICS.get(role_key, ROLE_RUBRICS["general"])
     domain_line = (
         f"- **垂直行业语境（用户自定义）**：`{domain_focus}`（叙事和能力映射优先贴合该行业的指标习惯与关注点，但严禁虚构该行业经历）"
@@ -127,7 +131,7 @@ def build_rubric_guidance(
     )
     signals = "；".join(rubric["key_signals"])
     red_flags = "；".join(rubric["red_flags"])
-    return (
+    base_block = (
         f"【目标岗位双轴标杆范式：{rubric['name']}】\n"
         f"- **核心 Bullet 公式**：{rubric['formula']}\n"
         f"- **HR/业务最看重信号**：{signals}\n"
@@ -135,3 +139,8 @@ def build_rubric_guidance(
         f"{domain_line}\n"
         f"{bg_note}"
     )
+    if include_exemplars:
+        ex_block = build_exemplar_guidance(role_key=role_key, language=language)
+        if ex_block:
+            return f"{base_block}\n\n{ex_block}"
+    return base_block
