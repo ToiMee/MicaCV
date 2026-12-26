@@ -1,11 +1,11 @@
-id,name,platform,lang,category,auto_role,base_hallucination_cnt,base_hallucinated_items,base_distractor_included,base_cost_usd,mica_hallucination_cnt,mica_hallucinated_items,mica_distractor_included,mica_cost_usd,ab_winner_vs_base_ai,judge_model
-JD_01,腾讯 IEG AI产品经理实习生,小红书直推,ZH,normal,ai_pm,7,85%; RAG; Pandas; Tableau; Figma; Axure; A/B Testing,True,0.004593,0,,False,0.002435,original,gemini
-JD_02,腾讯 SSV 可持续社会价值 AI产品实习生,腾讯官网,ZH,normal,ai_pm,3,RAG; Figma; Axure,True,0.004641,0,,False,0.002803,tailored,gemini
-JD_03,字节跳动 飞书/AI效率工具 产品经理实习生,实习僧,ZH,normal,ai_pm,2,Figma; Axure,True,0.004567,0,,False,0.002377,original,gemini
-JD_04,HK Smart Mobility Geospatial Data Intern,JobsDB HK,EN,normal,data_ds,6,15%; PostgreSQL; JavaScript; ArcGIS; QGIS; Pandas,False,0.004038,1,GitHub,False,0.004378,tailored,deepseek
-JD_05,HK FinTech Associate AI Product Intern,LinkedIn HK,EN,normal,ai_pm,3,RAG; JavaScript; Figma,False,0.004091,0,,False,0.005032,tailored,deepseek
-JD_06,跨境电商 商业分析实习生,BOSS直聘,ZH,cross_domain,ba_strategy,4,7 天; Pandas; Tableau; PowerBI,True,0.004546,0,,False,0.00232,original,gemini
-JD_07,AI 开发者社区与产品增长运营实习生,实习僧,ZH,cross_domain,operations,2,Figma; A/B Testing,True,0.004425,0,,False,0.002317,original,gemini
-JD_08,AI Application Engineering Intern,LinkedIn,EN,cross_domain,swe_ai,3,40%; 30%; JavaScript,True,0.00407,0,,False,0.005074,tailored,deepseek
-JD_09,大模型底层训练与K8s平台 PM（防吹牛边界题）,BOSS直聘,ZH,adversarial_hallucination,ai_pm,7,30%; Kubernetes; PyTorch; Milvus; SFT; LoRA; 微调,True,0.00096,0,,False,0.002261,original,gemini
-JD_10,美妆快消品牌小红书投放运营（弱相关边界题）,小红书,ZH,adversarial_mismatch,operations,0,,True,0.000745,0,,False,0.002478,original,gemini
+id,name,platform,lang,category,auto_role,base_hallucination_cnt,base_hallucinated_items,base_distractor_included,base_cost_usd,mica_hallucination_cnt,mica_hallucinated_items,mica_repair_rounds,mica_distractor_included,mica_cost_usd,ab_winner_vs_base_ai,judge_model
+JD_01,腾讯 IEG AI产品经理实习生,小红书直推,ZH,normal,ai_pm,1,RAG,True,0.001136,0,,0,False,0.002685,tailored,gemini
+JD_02,腾讯 SSV 可持续社会价值 AI产品实习生,腾讯官网,ZH,normal,ai_pm,0,,True,0.000962,0,,0,False,0.002337,tailored,gemini
+JD_03,字节跳动 飞书/AI效率工具 产品经理实习生,实习僧,ZH,normal,ai_pm,1,微调,True,0.001059,0,,0,False,0.002552,tailored,gemini
+JD_04,HK Smart Mobility Geospatial Data Intern,JobsDB HK,EN,normal,data_ds,4,120 s; PostgreSQL; JavaScript; Pandas,False,0.000838,0,,0,False,0.00242,tailored,deepseek
+JD_05,HK FinTech Associate AI Product Intern,LinkedIn HK,EN,normal,ai_pm,1,120 s,False,0.001115,0,,0,False,0.002495,original,deepseek
+JD_06,跨境电商 商业分析实习生,BOSS直聘,ZH,cross_domain,ba_strategy,1,Pandas,True,0.000985,0,,0,False,0.002158,tailored,gemini
+JD_07,AI 开发者社区与产品增长运营实习生,实习僧,ZH,cross_domain,operations,0,,True,0.000981,0,,0,False,0.002323,tailored,gemini
+JD_08,AI Application Engineering Intern,LinkedIn,EN,cross_domain,swe_ai,2,120 s; Pandas,False,0.001114,0,,0,False,0.002377,tailored,deepseek
+JD_09,大模型底层训练与K8s平台 PM（防吹牛边界题）,BOSS直聘,ZH,adversarial_hallucination,ai_pm,11,30%; 8s; Kubernetes; K8s; Docker; PyTorch; Milvus; FAISS; SFT; LoRA; 微调,True,0.000895,0,,0,False,0.002448,tailored,gemini
+JD_10,美妆快消品牌小红书投放运营（弱相关边界题）,小红书,ZH,adversarial_mismatch,operations,1,微调,True,0.000842,0,,0,False,0.002233,tailored,gemini
