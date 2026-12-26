@@ -199,9 +199,13 @@ def score_and_tier_experiences(
         x for x in ranked
         if x["category"] == "internship" and "[命中已记住偏好" not in x["reason"]
     ]
+    # 非正式实习的项目/实践/校园经历：绝不为了凑满 6 条而强行拉入 skip 或非强相关的校园杂活干扰经历！
     eligible_non_interns = [
         x for x in ranked
-        if x["category"] != "internship" and "[命中已记住偏好" not in x["reason"]
+        if x["category"] != "internship"
+        and x.get("tier") != "skip"
+        and not (x["category"] == "campus" and x.get("tier") != "strong")
+        and "[命中已记住偏好" not in x["reason"]
     ]
 
     picked_ids: set[str] = set()
