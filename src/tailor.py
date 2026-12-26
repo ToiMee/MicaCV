@@ -148,9 +148,10 @@ def verify_anti_hallucination(
 
     # 1. 检测脑补数字（数字 + 语义单位联合比对，杜绝原库 3% 误放行编造的 3天 / 6个佛龛误放行 6个月）
     hallucinated_numbers = []
-    # 剔除 Markdown 溯源注释/链接干扰
+    # 剔除 Markdown 溯源注释/链接干扰（含无协议前缀的 github.com/...）
     clean_body = re.sub(r"\[溯源:[^\]]+\]", "", resume_body)
     clean_body = re.sub(r"https?://\S+", "", clean_body)
+    clean_body = re.sub(r"(?:www\.)?github\.com/\S+", "", clean_body, flags=re.IGNORECASE)
     for m in METRIC_NUM_PATTERN.finditer(clean_body):
         token = m.group().strip()
         num_m = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", token)
@@ -201,6 +202,83 @@ def verify_anti_hallucination(
     }
 
 
+def _auto_repair_hard_hallucinations(
+    resume_body: str,
+    guardrail: dict,
+    source_cards: list[dict],
+    language: str = "ZH",
+    provider: str = "deepseek",
+    all_vault_cards: list[dict] | None = None,
+    max_rounds: int = 2,
+) -> tuple[str, dict, list[dict]]:
+    """
+    硬幻觉自动回炉自愈闭环（Auto-Repair Loop）：
+    仅当确定性校验器检测到未授权数字 / 虚构硬技能 / 未授权到岗承诺时触发，
+    精准定向删改违规词并复检，目标将硬幻觉出口压至严格 0（不压制正常的表达润色）。
+    """
+    repair_stats: list[dict] = []
+    cur_body = resume_body
+    cur_guard = guardrail
+    truth_ledger = _format_cards_as_truth_ledger(source_cards)
+    lang_note = "保持原中文结构与流畅度" if language.upper() == "ZH" else "Keep original English structure and crispness"
+
+    for _ in range(max_rounds):
+        if cur_guard["zero_hallucination_pass"]:
+            break
+        issues = []
+        if cur_guard.get("hallucinated_numbers"):
+            issues.append(f"- 事实库未出现的数字/指标：{', '.join(cur_guard['hallucinated_numbers'])}")
+        if cur_guard.get("hallucinated_skills"):
+            issues.append(f"- 事实库未出现的硬技能词：{', '.join(cur_guard['hallucinated_skills'])}")
+        if cur_guard.get("hallucinated_claims"):
+            issues.append(f"- 未授权的到岗/现居/提前入职承诺：{', '.join(cur_guard['hallucinated_claims'])}")
+        issue_block = "\n".join(issues)
+
+        repair_prompt = f"""你是 MicaCV 硬幻觉外科手术修复器。确定性校验器在下方【当前简历正文】中拦截到了以下【严禁出现的违规项】：
+{issue_block}
+
+请执行**最小范围定向删除/替换**，将上述每一项违规内容从正文中彻底消除，且严格遵守：
+1. 仅移除或替换为下方【唯一事实库】中真实存在的数字与工具词；若原库没有对应数字/工具，直接删去该数字/技能词并用自然通顺的事实句衔接；
+2. 严禁引入任何新的未授权数字、硬技能词或到岗/现居/提前入职承诺；
+3. 保留原有模块顺序、标题日期格式、`[溯源: ...]` 标签与流畅度，不要无故缩水或改写无关段落；{lang_note}；
+4. 只输出修复后的纯净 Markdown 简历正文（不要输出解释文字或顾问批注区）。
+
+【唯一事实库】
+{truth_ledger}
+
+【当前简历正文】
+{cur_body}
+"""
+        r = call_llm(
+            prompt=repair_prompt,
+            system_prompt="你是精准的硬幻觉修复器，只定向消除违禁数字、虚构硬技能和未授权承诺，绝不引入新违规。",
+            provider=provider,
+            temperature=0.0,
+        )
+        repair_stats.append({k: v for k, v in r.items() if k != "text"})
+        cand_body = _split_resume_and_advisor_notes(r["text"])[0].strip()
+        cand_guard = verify_anti_hallucination(cand_body, source_cards, all_vault_cards=all_vault_cards)
+        if cand_guard["hallucination_count"] <= cur_guard["hallucination_count"]:
+            cur_body = cand_body
+            cur_guard = cand_guard
+        if cur_guard["zero_hallucination_pass"]:
+            break
+
+    return cur_body, cur_guard, repair_stats
+
+
+def _merge_llm_stats(base_stats: dict, extra_stats: list[dict]) -> dict:
+    """合并主生成与自动自愈轮次的 token / 耗时 / 成本，确保评测账单 100% 透明真实。"""
+    merged = dict(base_stats)
+    merged["repair_rounds"] = len(extra_stats)
+    for st in extra_stats:
+        merged["input_tokens"] = merged.get("input_tokens", 0) + st.get("input_tokens", 0)
+        merged["output_tokens"] = merged.get("output_tokens", 0) + st.get("output_tokens", 0)
+        merged["latency_s"] = round(merged.get("latency_s", 0.0) + st.get("latency_s", 0.0), 3)
+        merged["cost_usd"] = round(merged.get("cost_usd", 0.0) + st.get("cost_usd", 0.0), 6)
+    return merged
+
+
 def tailor_resume_md(
     selected_cards: list[dict],
     education_cards: list[dict],
@@ -212,12 +290,27 @@ def tailor_resume_md(
     provider: str = "deepseek",
     job_type: str = "intern",
     all_vault_cards: list[dict] | None = None,
+    interests_text: str = "",
 ) -> dict:
     """
     执行 Step 4：基于双轴标杆范式 + 团队情报 + 唯一事实库，生成 Markdown 定制简历与顾问批注，
     并自动跑确定性反幻觉 Diff 校验器。
     """
-    all_source_cards = education_cards + selected_cards
+    interests_clean = (interests_text or "").strip()
+    interest_cards = []
+    if interests_clean:
+        interest_cards.append({
+            "meta": {
+                "id": "user_interests",
+                "title": "候选人主动填写的个人兴趣爱好",
+                "category": "interests",
+                "verified_skills": [],
+                "verified_metrics": [],
+            },
+            "body": f"- 个人兴趣爱好：{interests_clean}",
+        })
+    all_source_cards = education_cards + selected_cards + interest_cards
+    eff_vault_cards = (list(all_vault_cards) + interest_cards) if all_vault_cards else None
     has_direct_internship = any(c["meta"].get("category") == "internship" for c in selected_cards)
     rubric_text = build_rubric_guidance(
         role_key=role_key,
@@ -225,6 +318,11 @@ def tailor_resume_md(
         has_direct_internship=has_direct_internship,
     )
     truth_ledger = _format_cards_as_truth_ledger(all_source_cards)
+    interests_prompt_note = (
+        f"\n     - **个人兴趣爱好（用户本次主动填写）**：`{interests_clean}` —— 请在底部模块（如 `## 技能与兴趣` / `## Skills & Interests`）单列 1 行简洁的 `- **兴趣爱好**：...`（英文 `- **Interests**: ...`），并可按需自然呼应「个人简介」第 2 要素，绝不编造未填写的爱好。"
+        if interests_clean
+        else ""
+    )
 
     lang_instruction = (
         "请使用专业、地道的**中文**撰写简历（保留必要英文技术专有名词）。顾问批注标题必须严格使用 `## 🧭 MicaCV 顾问批注区`。"
@@ -260,7 +358,7 @@ def tailor_resume_md(
   4. **`## 技能`（英文版 `## Skills`；若事实库确有已核实作品集链接/代表作，可用 `## 技能与作品` 在底部紧凑占 1–2 行收尾）**：
      - 只列行业通用的真实工具、技术栈与专业方法论（且必须源自事实库）；
      - **严禁出现「已核实技能」等内部术语，严禁出现「观摩」「初步了解」等显弱措辞，严禁把「ERP」或单项目具体功能名（如“ATS PDF 导出”“反幻觉 Diff 校验”“MLLM 识图”）塞进技能栏**（可概括为事实库已有的通用技术如 `Streamlit、AI Agent 工作流、多模态 API 集成`）；
-     - **语言栏保持极简**：只写考试或等级名称（如 `雅思 6.5、CET-6`），**严禁**在语言后附加任何括号解释或“普通话母语 / 具备全英文汇报实践”等冗余描述。
+     - **语言栏保持极简**：只写考试或等级名称（如 `雅思 6.5、CET-6`），**严禁**在语言后附加任何括号解释或“普通话母语 / 具备全英文汇报实践”等冗余描述。{interests_prompt_note}
 - **第二部分：`## 🧭 MicaCV 顾问批注区`（英文版用 `## 🧭 MicaCV Advisor Notes`）**，包含 4 小节：
   1. **排序与迁移意图说明**（解释为何把第 1 段经历置顶、以及非垂直经历如何向目标岗迁移）；
   2. **可补充量化建议清单**（针对 `verified_metrics` 较薄的卡片，提示用户自己还能补充哪些真实数据）；
@@ -286,16 +384,31 @@ def tailor_resume_md(
         temperature=0.2,
     )
     stats = {k: v for k, v in res.items() if k != "text"}
-    guardrail = verify_anti_hallucination(res["text"], all_source_cards, all_vault_cards=all_vault_cards)
+    body_md, notes_md = _split_resume_and_advisor_notes(res["text"])
+    guardrail = verify_anti_hallucination(body_md, all_source_cards, all_vault_cards=eff_vault_cards)
+    repair_stats: list[dict] = []
+    if not guardrail["zero_hallucination_pass"]:
+        body_md, guardrail, repair_stats = _auto_repair_hard_hallucinations(
+            body_md,
+            guardrail,
+            all_source_cards,
+            language=language,
+            provider=provider,
+            all_vault_cards=eff_vault_cards,
+            max_rounds=2,
+        )
+    full_md = f"{body_md.strip()}\n\n{notes_md}".strip() if notes_md else body_md.strip()
+    stats = _merge_llm_stats(stats, repair_stats)
 
     return {
         "language": language.upper(),
         "role_key": role_key,
         "domain_focus": domain_focus,
-        "full_md": res["text"],
-        "resume_body_md": _split_resume_and_advisor_notes(res["text"])[0],
-        "advisor_notes_md": _split_resume_and_advisor_notes(res["text"])[1],
+        "full_md": full_md,
+        "resume_body_md": body_md,
+        "advisor_notes_md": notes_md,
         "anti_hallucination_audit": guardrail,
+        "repair_rounds": len(repair_stats),
         "stats": stats,
     }
 
@@ -353,9 +466,21 @@ def refine_resume_with_critique(
     )
     refined_body = _split_resume_and_advisor_notes(res["text"])[0]
     guardrail = verify_anti_hallucination(refined_body, source_cards, all_vault_cards=all_vault_cards)
-    stats = {k: v for k, v in res.items() if k != "text"}
+    repair_stats: list[dict] = []
+    if not guardrail["zero_hallucination_pass"]:
+        refined_body, guardrail, repair_stats = _auto_repair_hard_hallucinations(
+            refined_body,
+            guardrail,
+            source_cards,
+            language=language,
+            provider=provider,
+            all_vault_cards=all_vault_cards,
+            max_rounds=2,
+        )
+    stats = _merge_llm_stats({k: v for k, v in res.items() if k != "text"}, repair_stats)
     return {
         "refined_body_md": refined_body,
         "anti_hallucination_audit": guardrail,
+        "repair_rounds": len(repair_stats),
         "stats": stats,
     }

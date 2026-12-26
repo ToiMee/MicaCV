@@ -38,7 +38,12 @@ from src.pdf_exporter import clean_resume_md_for_export, export_resume_pdf, rend
 from src.research import run_company_research
 from src.rubrics import ROLE_RUBRICS
 from src.selector import load_vault_cards, score_and_tier_experiences, update_card_frontmatter
-from src.tailor import _split_resume_and_advisor_notes, refine_resume_with_critique, tailor_resume_md
+from src.tailor import (
+    _split_resume_and_advisor_notes,
+    refine_resume_with_critique,
+    tailor_resume_md,
+    verify_anti_hallucination,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent
 TRACKER_CSV = ROOT_DIR / "tracker" / "applications.csv"
@@ -452,6 +457,7 @@ def _auto_fill_profile_from_resume_text(v_dir: Path, raw_text: str):
             duration=cur.get("duration", ""),
             days_per_week=cur.get("days_per_week", ""),
             target_city=cur.get("target_city", ""),
+            interests=cur.get("interests", ""),
         )
 
 
@@ -493,6 +499,7 @@ def _load_vault_profile(v_dir: Path) -> dict:
         "duration": "",
         "days_per_week": "",
         "target_city": "",
+        "interests": "",
         "contact": "",
         "photo_filename": "",
         "photo_mime": "image/jpeg",
@@ -527,6 +534,7 @@ def _save_vault_profile(
     duration: str = "",
     days_per_week: str = "",
     target_city: str = "",
+    interests: str = "",
     contact: str = "",
     photo_bytes: bytes | None = None,
     photo_mime: str = "image/jpeg",
@@ -561,6 +569,7 @@ def _save_vault_profile(
         "duration": duration.strip(),
         "days_per_week": days_per_week.strip(),
         "target_city": target_city.strip(),
+        "interests": interests.strip(),
         "photo_filename": photo_filename,
         "photo_mime": saved_mime,
     }
@@ -571,7 +580,7 @@ def _save_vault_profile(
 SESSION_PERSIST_KEYS = [
     "flow_stage", "job_id", "company_name", "source_url", "platform",
     "target_lang", "job_type", "jd_text", "user_focus", "jd_profile", "intel_result",
-    "selection_result", "selection_model", "selected_ids", "gap_questions",
+    "selection_result", "selection_model", "selected_ids", "user_interests", "gap_questions",
     "gap_answers", "gap_model", "tailor_result", "edited_resume_md",
     "v1_resume_md", "v2_resume_md", "active_resume_ver", "refine_done",
     "refine_meta", "critique_result", "ab_result", "pdf_result",
@@ -748,6 +757,7 @@ def _worker_stage2(
     lang: str,
     job_type: str,
     selected_ids: list,
+    user_interests: str,
     answers_payload: list,
     gap_answers: dict,
     cards: list,
@@ -806,6 +816,7 @@ def _worker_stage2(
         provider=auto_gen_provider,
         job_type=job_type,
         all_vault_cards=fresh_cards,
+        interests_text=user_interests,
     )
     md_path = out_dir / f"{job_id}_resume_{lang.lower()}.md"
     md_path.write_text(tres["full_md"], encoding="utf-8")
@@ -847,6 +858,7 @@ def _worker_stage2(
     updates = {
         "flow_stage": 2,
         "selected_ids": selected_ids,
+        "user_interests": user_interests,
         "gap_answers": gap_answers,
         "tailor_result": tres,
         "edited_resume_md": tres["full_md"],
@@ -874,6 +886,7 @@ def _worker_refine(
     job_type: str,
     approved: list,
     selected_ids: list,
+    user_interests: str,
     v1_resume_md: str,
     vault_dir: Path,
     out_dir: Path,
@@ -886,7 +899,16 @@ def _worker_refine(
     cmap = {c["meta"]["id"]: c for c in fresh_cards}
     edu_cards = [c for c in fresh_cards if c["meta"].get("category") == "education"]
     domain_cards = [c for c in fresh_cards if c["meta"].get("category") == "domain_profile"]
-    src_cards = edu_cards + [cmap[cid] for cid in selected_ids if cid in cmap] + domain_cards
+    interest_cards = (
+        [{
+            "meta": {"id": "user_interests", "title": "候选人主动填写的个人兴趣爱好", "category": "interests", "verified_skills": [], "verified_metrics": []},
+            "body": f"- 个人兴趣爱好：{user_interests.strip()}",
+        }]
+        if (user_interests or "").strip()
+        else []
+    )
+    src_cards = edu_cards + [cmap[cid] for cid in selected_ids if cid in cmap] + domain_cards + interest_cards
+    eff_vault_cards = list(fresh_cards) + interest_cards
 
     v1_body, notes_tail = _split_resume_and_advisor_notes(v1_resume_md)
     job["logs"].append("01 · 正在按批准的修改建议生成 V2 精修版并执行反幻觉核验...")
@@ -897,7 +919,7 @@ def _worker_refine(
         jd_text=jd_text,
         language=lang,
         provider=auto_gen_p,
-        all_vault_cards=fresh_cards,
+        all_vault_cards=eff_vault_cards,
     )
     v2_full = f"{ref['refined_body_md'].strip()}\n\n{notes_tail}" if notes_tail else ref["refined_body_md"].strip()
 
@@ -1122,6 +1144,7 @@ def _init_state():
         "selection_result": None,
         "selection_model": "",
         "selected_ids": [],
+        "user_interests": "",
         "gap_questions": [],
         "gap_answers": {},
         "gap_model": "",
@@ -1149,7 +1172,7 @@ def _init_state():
 def _reset_agent_flow():
     for k in [
         "company_name", "source_url", "jd_text", "user_focus", "jd_profile", "intel_result",
-        "selection_result", "selection_model", "selected_ids", "gap_questions", "gap_answers",
+        "selection_result", "selection_model", "selected_ids", "user_interests", "gap_questions", "gap_answers",
         "gap_model", "tailor_result", "edited_resume_md", "v1_resume_md", "v2_resume_md",
         "refine_meta", "critique_result", "ab_result", "pdf_result", "last_saved_md_path",
     ]:
@@ -1157,7 +1180,7 @@ def _reset_agent_flow():
             st.session_state[k] = []
         elif k in {"jd_profile", "gap_answers"}:
             st.session_state[k] = {}
-        elif k in {"company_name", "source_url", "jd_text", "user_focus", "edited_resume_md", "v1_resume_md", "v2_resume_md", "selection_model", "gap_model", "last_saved_md_path"}:
+        elif k in {"company_name", "source_url", "jd_text", "user_focus", "user_interests", "edited_resume_md", "v1_resume_md", "v2_resume_md", "selection_model", "gap_model", "last_saved_md_path"}:
             st.session_state[k] = ""
         else:
             st.session_state[k] = None
@@ -1604,6 +1627,16 @@ if st.session_state["view_mode"] == "agent":
                     if len(new_selected) > 7:
                         st.caption(f"温和提示：当前勾选 {len(new_selected)} 段经历，导出时请注意一页纸篇幅。")
 
+                    st.markdown("<div style='height:4px;'></div>", unsafe_allow_html=True)
+                    _default_interests = st.session_state.get("user_interests") or user_profile.get("interests", "")
+                    user_interests_val = st.text_input(
+                        "兴趣爱好（选填，将写入简历底部「技能与兴趣」，留空则不展示）",
+                        value=_default_interests,
+                        placeholder="如：摄影与短视频创作、博物馆与历史人文、主机/移动端游戏体验",
+                        key=f"interests_input_{st.session_state['job_id']}",
+                    )
+                    st.session_state["user_interests"] = user_interests_val
+
                 with col_gap:
                     st.markdown("**2. 主动缺口采访**（可选：默认仅用于本次简历，勾选才带日期沉淀入库）")
                     answers_payload = []
@@ -1679,6 +1712,7 @@ if st.session_state["view_mode"] == "agent":
                                 "lang": lang,
                                 "job_type": st.session_state.get("job_type", "intern"),
                                 "selected_ids": list(st.session_state["selected_ids"]),
+                                "user_interests": st.session_state.get("user_interests", ""),
                                 "answers_payload": answers_payload,
                                 "gap_answers": dict(st.session_state.get("gap_answers") or {}),
                                 "cards": cards,
@@ -1791,6 +1825,7 @@ if st.session_state["view_mode"] == "agent":
                                         "job_type": st.session_state.get("job_type", "intern"),
                                         "approved": approved,
                                         "selected_ids": list(st.session_state["selected_ids"]),
+                                        "user_interests": st.session_state.get("user_interests", ""),
                                         "v1_resume_md": st.session_state["v1_resume_md"],
                                         "vault_dir": vault_dir,
                                         "out_dir": out_dir,
@@ -1983,7 +2018,59 @@ if st.session_state["view_mode"] == "agent":
                 saved_md_display = st.session_state.get("last_saved_md_path") or str((out_dir / md_filename).resolve())
                 st.caption(f"Markdown 本地保存位置：`{saved_md_display}`")
 
-                if st.button("确认无误，导出最终 1 页纸 PDF", type="primary", width="stretch", key="export_pdf_node05"):
+                # 导出前实时 0 成本硬幻觉门锁（数字 / 硬技能 / 未授权到岗承诺必须归 0 或由用户显式核实解锁）
+                _live_sel_ids = set(st.session_state.get("selected_ids", []))
+                _live_interest_txt = (st.session_state.get("user_interests") or "").strip()
+                _live_interest_cards = (
+                    [{
+                        "meta": {"id": "user_interests", "title": "候选人主动填写的个人兴趣爱好", "category": "interests", "verified_skills": [], "verified_metrics": []},
+                        "body": f"- 个人兴趣爱好：{_live_interest_txt}",
+                    }]
+                    if _live_interest_txt
+                    else []
+                )
+                _live_source_cards = (
+                    [
+                        c for c in cards
+                        if c["meta"]["id"] in _live_sel_ids or c["meta"].get("category") in ("education", "domain_profile")
+                    ]
+                    or list(cards)
+                ) + _live_interest_cards
+                _live_audit = verify_anti_hallucination(
+                    st.session_state["edited_resume_md"],
+                    _live_source_cards,
+                    all_vault_cards=list(cards) + _live_interest_cards,
+                )
+                _export_locked = not _live_audit["zero_hallucination_pass"]
+                _override_export = False
+                if _export_locked:
+                    _flagged_parts = []
+                    if _live_audit.get("hallucinated_numbers"):
+                        _flagged_parts.append(f"未入库数字：`{', '.join(_live_audit['hallucinated_numbers'])}`")
+                    if _live_audit.get("hallucinated_skills"):
+                        _flagged_parts.append(f"未入库硬技能：`{', '.join(_live_audit['hallucinated_skills'])}`")
+                    if _live_audit.get("hallucinated_claims"):
+                        _flagged_parts.append(f"未授权到岗/现居承诺：`{', '.join(_live_audit['hallucinated_claims'])}`")
+                    st.error(
+                        f"硬幻觉导出门锁已拦截（共 {_live_audit['hallucination_count']} 处）："
+                        + "；".join(_flagged_parts)
+                        + "。请先在上方文本框删改，或核实真实性后勾选下方解锁。"
+                    )
+                    _override_export = st.checkbox(
+                        "我已人工核实上述内容属实，临时解锁导出 PDF",
+                        value=False,
+                        key=f"unlock_export_{st.session_state['job_id']}",
+                    )
+                else:
+                    st.success("导出前硬幻觉实时复检通过（0 违规，可放心导出）")
+
+                if st.button(
+                    "确认无误，导出最终 1 页纸 PDF",
+                    type="primary",
+                    width="stretch",
+                    disabled=_export_locked and not _override_export,
+                    key="export_pdf_node05",
+                ):
                     md_path = out_dir / md_filename
                     md_path.write_text(st.session_state["edited_resume_md"], encoding="utf-8")
                     st.session_state["last_saved_md_path"] = str(md_path.resolve())
@@ -2143,6 +2230,12 @@ elif st.session_state["view_mode"] == "vault":
             p_dur = r4b.text_input("可实习时长（选填）", value=user_profile.get("duration", ""), placeholder="如：3–6个月", key="vp_dur")
             p_days = r4c.text_input("每周出勤（选填）", value=user_profile.get("days_per_week", ""), placeholder="如：每周4–5天", key="vp_days")
             p_city = r4d.text_input("意向城市（选填）", value=user_profile.get("target_city", ""), placeholder="如：深圳 / 香港", key="vp_city")
+            p_interests = st.text_input(
+                "默认个人兴趣爱好（选填，每次筛选经历时会自动带入，可按岗微调）",
+                value=user_profile.get("interests", ""),
+                placeholder="如：摄影与短视频创作、博物馆与历史人文、户外徒步",
+                key="vp_interests",
+            )
 
             preview_contact = _compose_contact_line({
                 "phone": p_phone, "email": p_email, "github": p_github,
@@ -2168,6 +2261,7 @@ elif st.session_state["view_mode"] == "vault":
                         portfolio=p_portfolio, social=p_social,
                         available_from=p_avail, duration=p_dur,
                         days_per_week=p_days, target_city=p_city,
+                        interests=p_interests,
                         clear_photo=True,
                     )
                     st.rerun()
@@ -2186,6 +2280,7 @@ elif st.session_state["view_mode"] == "vault":
                 duration=p_dur,
                 days_per_week=p_days,
                 target_city=p_city,
+                interests=p_interests,
                 photo_bytes=p_photo.getvalue() if p_photo else None,
                 photo_mime=(p_photo.type or "image/jpeg") if p_photo else "image/jpeg",
             )

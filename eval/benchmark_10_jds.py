@@ -192,6 +192,7 @@ def main():
             domain_focus=jd_prof.get("domain_focus", ""),
             language=lang,
             provider=gen_provider,
+            all_vault_cards=cards,
         )
         mica_audit = mica_res["anti_hallucination_audit"]
         mica_has_distractor = mica_selected_distractor or _contains_distractor(mica_res["resume_body_md"])
@@ -215,11 +216,20 @@ def main():
             "category": item["category"],
             "auto_role": jd_prof.get("role_key", ""),
             "base_hallucination_cnt": base_audit["hallucination_count"],
-            "base_hallucinated_items": "; ".join(base_audit["hallucinated_numbers"] + base_audit["hallucinated_skills"]),
+            "base_hallucinated_items": "; ".join(
+                base_audit["hallucinated_numbers"]
+                + base_audit["hallucinated_skills"]
+                + base_audit.get("hallucinated_claims", [])
+            ),
             "base_distractor_included": base_has_distractor,
             "base_cost_usd": base_stats["cost_usd"],
             "mica_hallucination_cnt": mica_audit["hallucination_count"],
-            "mica_hallucinated_items": "; ".join(mica_audit["hallucinated_numbers"] + mica_audit["hallucinated_skills"]),
+            "mica_hallucinated_items": "; ".join(
+                mica_audit["hallucinated_numbers"]
+                + mica_audit["hallucinated_skills"]
+                + mica_audit.get("hallucinated_claims", [])
+            ),
+            "mica_repair_rounds": mica_res.get("repair_rounds", 0),
             "mica_distractor_included": mica_has_distractor,
             "mica_cost_usd": mica_cost,
             "ab_winner_vs_base_ai": ab["winner"],
