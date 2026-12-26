@@ -48,6 +48,12 @@ UNGROUNDED_INTEREST_PATTERNS = [
     re.compile(r"(?:genuine|strong|deep)\s+(?:interest|passion)\s+(?:in|for)\s+([A-Za-z0-9 &/\-]{3,32})", re.IGNORECASE),
 ]
 
+# V1.6 语义事实边界校验（0 LLM 成本）：拦截将“模拟/测算”夸大为“实际落地”、将“协助/带领下参与”夸大为“独立运营/全权负责”
+SIMULATION_ACTUAL_CLAIM_RE = re.compile(r"(实际覆盖|已覆盖|真实覆盖|成功覆盖|落地覆盖|实际服务|已服务)")
+SIMULATION_QUALIFIER_RE = re.compile(r"(模拟|仿真|测算|预估|假设|沙盘|理论)")
+OWNERSHIP_ESCALATION_RE = re.compile(r"(独立运营|独立负责全盘|独自操盘|独立主导全流程|全权负责|一人独立完成)")
+SOURCE_COLLAB_MARKER_RE = re.compile(r"(在他人带领下|在导师指导下|协助|辅助|小组分工|组内负责|共同完成|配合|参与[^。\n]{0,20}运营)")
+
 _INTEREST_STOP_TOKENS = {"行业", "领域", "方向", "产品", "技术", "工作", "发展", "生态", "体验", "数字", "数字化", "the", "and", "for", "with"}
 
 
@@ -340,6 +346,33 @@ def verify_anti_hallucination(
                 if label not in hallucinated_numbers:
                     hallucinated_numbers.append(label)
 
+        # 1b. V1.6 语义边界校验（仅在经历正文逐行比对所属卡片语料，0 LLM 成本）：
+        # (a) 禁止将「模拟/测算」改写为「实际覆盖/已服务」
+        if not in_summary_section:
+            sim_claim = SIMULATION_ACTUAL_CLAIM_RE.search(clean_ln)
+            if (
+                sim_claim
+                and not SIMULATION_QUALIFIER_RE.search(clean_ln)
+                and SIMULATION_QUALIFIER_RE.search(line_corpus)
+                and not SIMULATION_ACTUAL_CLAIM_RE.search(line_corpus)
+            ):
+                msg = f"语义失真(将模拟/测算写为实际落地:{sim_claim.group(1)})"
+                if msg not in hallucinated_claims:
+                    hallucinated_claims.append(msg)
+
+            # (b) 禁止将「在他人带领下/参与/协助」夸大为「独立运营/全权负责」
+            own_claim = OWNERSHIP_ESCALATION_RE.search(clean_ln)
+            if (
+                valid_cids
+                and own_claim
+                and SOURCE_COLLAB_MARKER_RE.search(line_corpus)
+                and own_claim.group(1) not in line_corpus
+                and not re.search(r"独立运营|独立主导|独自操盘|全权负责", line_corpus)
+            ):
+                msg = f"职责夸大(原库为协作/带领下参与，不可写成{own_claim.group(1)}:{','.join(valid_cids)})"
+                if msg not in hallucinated_claims:
+                    hallucinated_claims.append(msg)
+
     # 2. 检测虚构硬技能（词典中出现在正文但未出现在全量事实库的技能词）
     body_lower = clean_body.lower()
     for skill in HARD_SKILL_LEXICON:
@@ -526,6 +559,37 @@ def _merge_llm_stats(base_stats: dict, extra_stats: list[dict]) -> dict:
     return merged
 
 
+def _format_evidence_matrix_block(
+    jd_core_requirements: list[str] | None,
+    evidence_matrix: list[dict] | None,
+) -> str:
+    """将 Step 1 拆解出的「JD 核心能力 → 入选经历证据与篇幅预算表」格式化为高信号写作约束块。"""
+    if not jd_core_requirements and not evidence_matrix:
+        return ""
+    lines = ["【V1.6 JD 核心能力 → 必写证据与动态篇幅预算表（每段经历的“存在理由”）】"]
+    if jd_core_requirements:
+        lines.append("■ 目标 JD 核心能力拆解：" + " ｜ ".join(jd_core_requirements))
+    if evidence_matrix:
+        lines.append("■ 各入选经历分工与篇幅预算（宁可 3–5 段写透，绝不平均摊薄）：")
+        for idx, em in enumerate(evidence_matrix, 1):
+            budget_label = (
+                "🔥 重点写透（2–3 条高密度 Bullet）"
+                if em.get("depth_budget") == "deep"
+                else "📌 精炼写准（1–2 条紧扣迁移能力的短句）"
+            )
+            reqs = "、".join(em.get("matched_requirements") or []) or "通用迁移能力"
+            ev = (em.get("must_include_evidence") or "").strip()
+            ev_part = f"；必写核心证据：{ev}" if ev else ""
+            lines.append(
+                f"  {idx}. [{em.get('id', '')}] {em.get('title', '')} | {budget_label} | 证明能力：{reqs}{ev_part}"
+            )
+    lines.append(
+        "■ 强制自检：每段入选经历动笔前都必须先回答「这段证明了哪项 JD 核心能力？」；"
+        "上面列出的「必写核心证据」必须具体落进该经历正文的 Bullet 中（不能只在简介/技能栏一笔带过）。"
+    )
+    return "\n".join(lines)
+
+
 def tailor_resume_md(
     selected_cards: list[dict],
     education_cards: list[dict],
@@ -538,6 +602,8 @@ def tailor_resume_md(
     job_type: str = "intern",
     all_vault_cards: list[dict] | None = None,
     interests_text: str = "",
+    jd_core_requirements: list[str] | None = None,
+    evidence_matrix: list[dict] | None = None,
 ) -> dict:
     """
     执行 Step 4：基于双轴标杆范式 + 团队情报 + 唯一事实库，生成 Markdown 定制简历与顾问批注，
@@ -571,6 +637,7 @@ def tailor_resume_md(
         has_direct_internship=has_direct_internship,
     )
     truth_ledger = _format_cards_as_truth_ledger(all_source_cards)
+    evidence_block = _format_evidence_matrix_block(jd_core_requirements, evidence_matrix)
     interests_prompt_note = (
         f"\n     - **个人兴趣爱好（用户本次主动填写）**：`{interests_clean}` —— 请在底部模块（如 `## 技能与兴趣` / `## Skills & Interests`）单列 1 行简洁的 `- **兴趣爱好**：...`（英文 `- **Interests**: ...`），并可按需自然呼应「个人简介」第 2 要素，绝不编造未填写的爱好。"
         if interests_clean
@@ -595,7 +662,9 @@ def tailor_resume_md(
    - **标题行规范（确保日期自动右对齐）**：每段学历、实习、项目的标题行必须独占一行，有起止时间时写成 `**机构或项目名｜角色或学位** | 202X.XX–202X.XX`（**严禁加注「预计」「预计毕业」**）；若该卡片无起止时间，末尾严禁多打孤立的 `|` 或 `｜`；标题行与下方内容之间空一行！
    - **「最后一行必须超过 8 个字」硬性防短尾规则**：每条中文 Bullet 换行后，**最后一行绝不允许只剩 1–8 个字**（A4 每行约 44–48 个中文字：单行请控制在 **20–43 字**，双行请控制在 **55–88 字**，避开 45–53 字的短尾雷区！若只多出几个字，必须精简删去虚词压缩回上一行）。
    - **永久禁词规范**：严禁出现「观摩」「中外合作」「网页版」「预计」等字样（协作参与写「协作/协助」而非「观摩」）。
-   - **按岗位受众翻译表达视角（拒绝生硬堆砌技术黑话）**：面向管培生、产品、运营、市场等非纯研发岗写 AI/数据项目时，**必须突出“发现业务痛点 → 方案取舍与推进 → 可验证业务/效率结果”的解决思路**，而非罗列技术架构与模型术语；小组合作项目必须写明**个人明确分工**（如“负责建模与验证”），量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
+   - **按岗位受众翻译表达视角与语义边界红线（拒绝堆砌黑话与失真夸大）**：
+     - 面向管培生、产品、运营、市场、商分等非纯研发岗写 AI/数据项目时，**每段经历必须回答“这段证明了候选人适合目标 JD 的哪项核心能力？”**，突出“发现业务痛点 → 方案取舍与推进 → 可验证业务/效率结果”的解决思路，而非罗列技术架构与模型术语；
+     - **严守职责与模拟边界**：原库写“参与/协助/在他人带领下”时绝不可写成“独立运营/全权负责”；小组合作项目须写明个人分工（如“负责建模与验证”）；原库写“模拟/测算覆盖”时绝不可写成“实际覆盖/已覆盖”；量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
    - 当前求职类型为 **{"实习生岗位（侧重快速上手、执行靠谱度、实操作品与可迁移潜力）" if job_type == "intern" else "正式全职岗位（侧重业务闭环、量化产出与独立负责深度）"}**。
    - 如果事实库中包含 `exp_00_domain_profile`（用户主动采访补充的行业体验/游戏理解等真实积累），请自然融入「个人简介」或对应模块，增强团队贴合度。
 5. {lang_instruction}
@@ -619,6 +688,8 @@ def tailor_resume_md(
   4. **导出 PDF 前人工终审清单**。
 
 {rubric_text}
+
+{evidence_block}
 
 【目标岗位 JD】
 {jd_text}
@@ -724,8 +795,14 @@ def refine_resume_with_critique(
     )
     refined_body = _split_resume_and_advisor_notes(res["text"])[0]
     guardrail = verify_anti_hallucination(refined_body, source_cards, all_vault_cards=all_vault_cards)
+    req_exp_cards = [
+        c for c in source_cards
+        if c["meta"].get("category") not in {"education", "domain_profile", "interests"}
+        and not str(c["meta"].get("id", "")).startswith("ephemeral_")
+    ]
+    missing_selected = _find_missing_selected_cards(refined_body, req_exp_cards)
     repair_stats: list[dict] = []
-    if not guardrail["zero_hallucination_pass"]:
+    if (not guardrail["zero_hallucination_pass"]) or missing_selected:
         refined_body, guardrail, repair_stats = _auto_repair_hard_hallucinations(
             refined_body,
             guardrail,
@@ -734,7 +811,11 @@ def refine_resume_with_critique(
             provider=provider,
             all_vault_cards=all_vault_cards,
             max_rounds=2,
+            required_selected_cards=req_exp_cards,
         )
+    else:
+        guardrail = dict(guardrail)
+        guardrail["missing_selected_cards"] = []
     stats = _merge_llm_stats({k: v for k, v in res.items() if k != "text"}, repair_stats)
     return {
         "refined_body_md": refined_body,

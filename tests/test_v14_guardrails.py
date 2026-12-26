@@ -360,6 +360,115 @@ def test_v15_missing_selected_card_caught_and_repaired():
     print("PASS: V1.5 #1 silently dropped selected card caught & auto-repaired")
 
 
+def test_v16_dynamic_selection_and_evidence_matrix():
+    fake_cards = [
+        {"file_path": "b.md", "body": "B站62万播放", "meta": {"id": "exp_bili", "title": "B站内容运营", "category": "practice", "org": "个人", "role": "运营", "is_core": True, "not_for": [], "verified_skills": [], "verified_metrics": ["62万播放"]}},
+        {"file_path": "x.md", "body": "小红书涨粉1200", "meta": {"id": "exp_xhs", "title": "小红书内容运营", "category": "practice", "org": "个人", "role": "运营", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": ["1200粉丝"]}},
+        {"file_path": "t.md", "body": "TikTok 58单", "meta": {"id": "exp_tk", "title": "TikTok Shop运营", "category": "practice", "org": "个人", "role": "运营", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": ["58单"]}},
+        {"file_path": "i1.md", "body": "龙门实习", "meta": {"id": "exp_int1", "title": "龙门石窟实习", "category": "internship", "org": "龙门", "role": "助理", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+        {"file_path": "i2.md", "body": "洛阳考古实习", "meta": {"id": "exp_int2", "title": "洛阳考古实习", "category": "internship", "org": "洛阳", "role": "GIS", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+        {"file_path": "p1.md", "body": "MicaCV", "meta": {"id": "exp_p1", "title": "MicaCV Agent", "category": "project", "org": "个人", "role": "开发者", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+        {"file_path": "p2.md", "body": "香港住房", "meta": {"id": "exp_p2", "title": "香港住房预测", "category": "project", "org": "HKU", "role": "成员", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+    ]
+    mock_obj = (
+        '{"jd_core_requirements":["爆款内容选题与涨粉","短视频剪辑与平台算法复盘","跨团队执行与活动落地"],'
+        '"evaluations":['
+        '{"id":"exp_bili","tier":"strong","relevance_score":10,"action_match_score":10,"matched_requirements":["爆款内容选题与涨粉"],"must_include_evidence":"单条视频62万播放","suggested_order_reason":"核心内容爆款证据"},'
+        '{"id":"exp_xhs","tier":"strong","relevance_score":9,"action_match_score":9,"matched_requirements":["爆款内容选题与涨粉"],"must_include_evidence":"3个月涨粉1200","suggested_order_reason":"图文运营增长证据"},'
+        '{"id":"exp_tk","tier":"strong","relevance_score":8,"action_match_score":8,"matched_requirements":["短视频剪辑与平台算法复盘"],"must_include_evidence":"短视频带货成交58单","suggested_order_reason":"商业转化闭环"},'
+        '{"id":"exp_int1","tier":"borderline","relevance_score":5,"action_match_score":6,"matched_requirements":["跨团队执行与活动落地"],"must_include_evidence":"跨部门协作执行巡查","suggested_order_reason":"职场执行靠谱度迁移"},'
+        '{"id":"exp_int2","tier":"borderline","relevance_score":3,"action_match_score":4,"matched_requirements":[],"must_include_evidence":"","suggested_order_reason":"GIS建库相关度较低"},'
+        '{"id":"exp_p1","tier":"borderline","relevance_score":5,"action_match_score":5,"matched_requirements":[],"must_include_evidence":"","suggested_order_reason":"偏AI工程"},'
+        '{"id":"exp_p2","tier":"borderline","relevance_score":4,"action_match_score":4,"matched_requirements":[],"must_include_evidence":"","suggested_order_reason":"偏学术建模"}'
+        ']}'
+    )
+    with patch("src.selector.call_llm", return_value={"text": mock_obj, "model": "mock", "cost_usd": 0.0, "fallback_used": False}):
+        out, _ = selector.score_and_tier_experiences(fake_cards, "自媒体内容运营实习生 JD", provider="gemini-lite")
+
+    selected = [c for c in out["candidates"] if c["selected"]]
+    sel_ids = {c["id"] for c in selected}
+    assert len(selected) == 4, f"Expected dynamic 4 cards (not forced 6!), got {len(selected)}: {sel_ids}"
+    assert sel_ids == {"exp_bili", "exp_xhs", "exp_tk", "exp_int1"}, sel_ids
+    assert len(out["jd_core_requirements"]) == 3
+    by_id = {c["id"]: c for c in selected}
+    assert by_id["exp_bili"]["depth_budget"] == "deep"
+    assert by_id["exp_xhs"]["depth_budget"] == "deep"
+    assert by_id["exp_tk"]["depth_budget"] == "deep"
+    assert by_id["exp_int1"]["depth_budget"] == "concise"
+
+    ev_block = tailor._format_evidence_matrix_block(out["jd_core_requirements"], out["evidence_matrix"])
+    assert "爆款内容选题与涨粉" in ev_block
+    assert "单条视频62万播放" in ev_block
+    assert "重点写透" in ev_block
+    print("PASS: V1.6 #1 & #2 dynamic 3-5 selection, depth budget & JD evidence matrix")
+
+
+def test_v16_simulation_to_actual_distortion_caught():
+    sim_card = {
+        "meta": {
+            "id": "exp_sim_housing",
+            "title": "香港住房压力与社区服务缺口研究",
+            "category": "project",
+            "verified_skills": ["Python"],
+            "verified_metrics": ["40 个街区", "25.1 万居民", "3 处"],
+        },
+        "body": "- 模拟新增 3 处社区服务中心可覆盖 40 个街区、约 25.1 万居民。",
+    }
+    distorted_md = (
+        "## 个人简介\n\n具备空间数据分析与方案设计能力，能够从数据中识别服务缺口并输出决策工具。\n\n"
+        "## 项目与实践经历\n\n"
+        "**香港住房压力与社区服务缺口研究** | 2026.10–2026.12 [溯源: exp_sim_housing]\n\n"
+        "- 新增 3 处社区服务中心，实际覆盖 40 个街区、约 25.1 万居民。"
+    )
+    audit_bad = tailor.verify_anti_hallucination(distorted_md, [sim_card])
+    assert not audit_bad["zero_hallucination_pass"], f"Simulation-as-actual should be caught: {audit_bad}"
+    assert any("语义失真" in c for c in audit_bad["hallucinated_claims"]), audit_bad
+
+    honest_md = (
+        "## 个人简介\n\n具备空间数据分析与方案设计能力，能够从数据中识别服务缺口并输出决策工具。\n\n"
+        "## 项目与实践经历\n\n"
+        "**香港住房压力与社区服务缺口研究** | 2026.10–2026.12 [溯源: exp_sim_housing]\n\n"
+        "- 模拟新增 3 处社区服务中心可覆盖 40 个街区、约 25.1 万居民。"
+    )
+    audit_ok = tailor.verify_anti_hallucination(honest_md, [sim_card])
+    assert audit_ok["zero_hallucination_pass"], f"Honest simulation phrasing falsely flagged: {audit_ok}"
+    print("PASS: V1.6 #3a simulation-to-actual distortion caught")
+
+
+def test_v16_ownership_escalation_caught():
+    collab_card = {
+        "meta": {
+            "id": "exp_collab_shop",
+            "title": "TikTok Shop 跨境电商运营",
+            "category": "practice",
+            "verified_skills": ["Tabcut"],
+            "verified_metrics": ["58 单", "2,100 美元"],
+        },
+        "body": "- 在他人带领下参与跨境店铺日常运营，2 个月成交 58 单、GMV 达 2,100 美元；独立剪辑商品展示短视频。",
+    }
+    escalated_md = (
+        "## 个人简介\n\n具备跨境电商实践经验与数据分析能力，善于发现业务问题并快速验证优化。\n\n"
+        "## 项目与实践经历\n\n"
+        "**TikTok Shop 跨境电商运营** | 2025.03–2025.06 [溯源: exp_collab_shop]\n\n"
+        "- 独立运营跨境店铺，2 个月成交 58 单、GMV 达 2,100 美元。"
+    )
+    audit_bad = tailor.verify_anti_hallucination(escalated_md, [collab_card])
+    assert not audit_bad["zero_hallucination_pass"], f"Ownership escalation should be caught: {audit_bad}"
+    assert any("职责夸大" in c for c in audit_bad["hallucinated_claims"]), audit_bad
+
+    accurate_md = (
+        "## 个人简介\n\n具备跨境电商实践经验与数据分析能力，善于发现业务问题并快速验证优化。\n\n"
+        "## 项目与实践经历\n\n"
+        "**TikTok Shop 跨境电商运营** | 2025.03–2025.06 [溯源: exp_collab_shop]\n\n"
+        "- 参与跨境店铺日常运营，2 个月成交 58 单、GMV 达 2,100 美元，并独立剪辑商品展示短视频。\n\n"
+        "**B 站个人内容运营** [溯源: exp_a_bilibili]\n\n"
+        "- 独立运营 B 站视频账号，单条原创视频获 62 万播放、4.8 万点赞。"
+    )
+    audit_ok = tailor.verify_anti_hallucination(accurate_md, [collab_card, SAMPLE_CARD_A])
+    assert audit_ok["zero_hallucination_pass"], f"Accurate ownership falsely flagged: {audit_ok}"
+    print("PASS: V1.6 #3b ownership escalation caught without false positives on solo cards")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -378,4 +487,7 @@ if __name__ == "__main__":
     test_v142_cohort_range_2025_to_2027_accepts_2026()
     test_v142_relative_redirect_urls_filtered_and_unwrapped()
     test_v15_missing_selected_card_caught_and_repaired()
-    print("\nALL 17 V1.5 REGRESSION TESTS PASSED!")
+    test_v16_dynamic_selection_and_evidence_matrix()
+    test_v16_simulation_to_actual_distortion_caught()
+    test_v16_ownership_escalation_caught()
+    print("\nALL 20 V1.6 REGRESSION TESTS PASSED!")

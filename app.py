@@ -788,6 +788,8 @@ def _worker_stage2(
     tracker_csv: Path,
     original_resume_text: str,
     base_snap: dict,
+    jd_core_requirements: list | None = None,
+    evidence_matrix: list | None = None,
 ) -> dict:
     auto_gen_provider = "deepseek" if lang == "ZH" else "gemini"
     auto_judge_provider = "gemini" if auto_gen_provider == "deepseek" else "deepseek"
@@ -825,6 +827,8 @@ def _worker_stage2(
         job_type=job_type,
         all_vault_cards=fresh_cards,
         interests_text=user_interests,
+        jd_core_requirements=jd_core_requirements,
+        evidence_matrix=evidence_matrix,
     )
     md_path = out_dir / f"{job_id}_resume_{lang.lower()}.md"
     md_path.write_text(tres["full_md"], encoding="utf-8")
@@ -1588,8 +1592,20 @@ if st.session_state["view_mode"] == "agent":
 
                 col_sel, col_gap = st.columns([1.28, 1], gap="large")
                 with col_sel:
-                    st.markdown("**1. 经历分层建议**（三类独立分区展示，最终决定权归你）")
+                    st.markdown("**1. 经历分层建议**（动态精选 3–5 段写透，最终决定权归你）")
                     sel = st.session_state["selection_result"]
+                    _jd_reqs = sel.get("jd_core_requirements") or []
+                    if _jd_reqs:
+                        _req_pills = " ".join(
+                            f"<span style='display:inline-block;background:#F4F4F5;color:#27272A;border:1px solid #E4E4E7;"
+                            f"border-radius:999px;padding:1px 8px;font-size:11.5px;margin:2px 4px 2px 0;'>{html_lib.escape(r)}</span>"
+                            for r in _jd_reqs
+                        )
+                        st.markdown(
+                            f"<div style='margin:2px 0 8px 0;font-size:12px;color:#52525B;'>"
+                            f"<b>JD 核心能力拆解：</b><br/>{_req_pills}</div>",
+                            unsafe_allow_html=True,
+                        )
                     new_selected = []
 
                     def _render_candidate_list(group_items: list[dict], group_title: str, group_hint: str):
@@ -1617,10 +1633,22 @@ if st.session_state["view_mode"] == "agent":
                                 else '<span class="pill pill-mid">备选</span>'
                             )
                             core_pill = '<span class="pill pill-core">核心</span>' if item["is_core"] else ""
+                            budget_pill = (
+                                '<span style="display:inline-block;background:#EFF6FF;color:#1D4ED8;border-radius:4px;'
+                                'padding:0 5px;font-size:11px;margin-left:4px;">重点写透</span>'
+                                if checked and item.get("depth_budget") == "deep"
+                                else ""
+                            )
+                            _mreqs = item.get("matched_requirements") or []
+                            _mreq_html = (
+                                f"<br/><span style='color:#0F766E;font-size:11.5px;'>证明能力：{html_lib.escape(' · '.join(_mreqs[:3]))}</span>"
+                                if _mreqs
+                                else ""
+                            )
                             c_body.markdown(
-                                f"{tier_pill}{core_pill} **{item['title']}** "
+                                f"{tier_pill}{core_pill}{budget_pill} **{item['title']}** "
                                 f"<span style='color:#71717A;font-size:12px;'>({int(item['relevance_score'])}/10)</span><br/>"
-                                f"<span style='color:#52525B;font-size:12.5px;'>{item['reason']}</span>",
+                                f"<span style='color:#52525B;font-size:12.5px;'>{item['reason']}</span>{_mreq_html}",
                                 unsafe_allow_html=True,
                             )
                             if c_btn.button("跳过", key=f"skip_{item['id']}", help="记住此类岗位以后自动跳过此经历", width="stretch"):
@@ -1641,7 +1669,7 @@ if st.session_state["view_mode"] == "agent":
                     _render_candidate_list(
                         intern_items,
                         f"1. 正式实习（共 {len(intern_items)} 段）",
-                        "外部企业/机构正式实习；即使不完全垂直也会提炼可迁移职场能力（默认保底勾选前 2 段）。",
+                        "外部企业/机构正式实习；默认动态保底最相关的 1 段，仅当第 2 段也强相关时自动选入 2 段（宁精勿杂）。",
                     )
                     _render_candidate_list(
                         proj_items,
@@ -1738,6 +1766,22 @@ if st.session_state["view_mode"] == "agent":
                         st.warning("请至少勾选 1 段经历再继续。")
                     else:
                         base_snap = {k: st.session_state.get(k) for k in SESSION_PERSIST_KEYS}
+                        _sel_obj = st.session_state.get("selection_result") or {}
+                        _cand_by_id = {c["id"]: c for c in (_sel_obj.get("candidates") or [])}
+                        _final_ev_matrix = []
+                        for _cid in st.session_state["selected_ids"]:
+                            _ci = _cand_by_id.get(_cid)
+                            if _ci:
+                                _final_ev_matrix.append({
+                                    "id": _ci["id"],
+                                    "title": _ci["title"],
+                                    "category": _ci.get("category", ""),
+                                    "tier": _ci.get("tier", "borderline"),
+                                    "depth_budget": _ci.get("depth_budget", "concise"),
+                                    "matched_requirements": _ci.get("matched_requirements") or [],
+                                    "must_include_evidence": _ci.get("must_include_evidence") or "",
+                                    "reason": _ci.get("reason", ""),
+                                })
                         _start_bg_job(
                             kind="stage2",
                             title=f"正在为「{prof.get('company', '')}」生成定制简历并完成独立评审...",
@@ -1760,6 +1804,8 @@ if st.session_state["view_mode"] == "agent":
                                 "tracker_csv": active_tracker_csv,
                                 "original_resume_text": st.session_state.get("original_resume_text", ""),
                                 "base_snap": base_snap,
+                                "jd_core_requirements": list(_sel_obj.get("jd_core_requirements") or []),
+                                "evidence_matrix": _final_ev_matrix,
                             },
                         )
                         st.rerun()

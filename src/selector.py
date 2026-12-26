@@ -104,25 +104,35 @@ def score_and_tier_experiences(
             "facts_preview": c["body"][:400],
         })
 
-    prompt = f"""你是经验丰富的招聘顾问与求职策略师。请对照下方【目标岗位 JD】和【团队情报】，对候选人经历库中的每一条经历进行评估、分层与排序建议。
+    prompt = f"""你是经验丰富的招聘顾问与求职策略师。请对照下方【目标岗位 JD】和【团队情报】，先拆解 JD 的核心能力要求，再对候选人经历库中的每一条经历做「岗位要求 → 具体证据」映射、分层与排序建议。
 
-【极其重要的防误选原则】
-1. **识破表面关键词伪相关**：如果某条项目/活动只是标题或文本里沾了“AI”“数据”“问卷”等字眼，但实质上是校园会务打杂或与目标岗核心工作脱节，必须判为 `skip` 或 `borderline`，绝不要因为字面重合判为 `strong`！
-2. **正式实习单独看重职场迁移能力**：对于 `category == "internship"` 的正式实习经历，即使行业不完全垂直，也应客观评估其可迁移能力（如执行靠谱度、跨团队沟通、活动落地、结构化数据/文档整理），并在 `suggested_order_reason` 中点明可向目标岗迁移的能力点。
-3. **商业/管培/运营/市场/产品岗优先「真实业务与市场闭环」**：若目标 JD 属于管培生、商业分析、运营、市场或产品方向，当候选人同时拥有「具备真实成交/用户增长/独立交付的产品或商业实践（如跨境电商店铺、自媒体账号增长、开源产品）」与「纯学术/纯科研课程实验」时，应优先把具备真实市场与用户反馈闭环的实践排在纯科研课程实验之前！
-4. **尊重 `is_core: true` 标记**：用户标为 `is_core: true` 的核心经历，在相关性合理的前提下应优先给高权重并解释如何排在前面。
-5. **只做透明建议，不替用户瞎编**：每条必须给出简洁的 1 句话中文理由（为什么推荐排前面 / 可迁移什么能力 / 为什么只放备选）。
+【极其重要的防误选与证据映射原则】
+1. **先拆 JD 核心要求（3–5 条）**：提炼该岗位最核心的 3–5 项胜任力/业务要求（如“竞品研究与定价策略”“用户/交易数据分析与异常识别”“内容选题与社媒增长”），不要写空泛口号。
+2. **识破表面关键词伪相关**：如果某条项目/活动只是标题或文本里沾了“AI”“数据”“问卷”等字眼，但实质上是校园会务打杂或与目标岗核心工作脱节，必须判为 `skip` 或 `borderline`，绝不要因为字面重合判为 `strong`！
+3. **正式实习单独看重职场迁移能力**：对于 `category == "internship"` 的正式实习经历，即使行业不完全垂直，也应客观评估其可迁移能力（如执行靠谱度、跨团队沟通、活动落地、结构化数据/文档整理），并在 `suggested_order_reason` 中点明可向目标岗迁移的能力点。
+4. **商业/管培/运营/市场/产品岗优先「真实业务与市场闭环」**：若目标 JD 属于管培生、商业分析、运营、市场或产品方向，当候选人同时拥有「具备真实成交/用户增长/独立交付的产品或商业实践（如跨境电商店铺、自媒体账号增长、开源产品）」与「纯学术/纯科研课程实验」时，应优先把具备真实市场与用户反馈闭环的实践排在纯科研课程实验之前！
+5. **尊重 `is_core: true` 标记**：用户标为 `is_core: true` 的核心经历，在相关性合理的前提下应优先给高权重并解释如何排在前面。
+6. **每条经历给出「必写核心证据」**：从该卡片真实事实中提炼 1 句最能证明其匹配目标 JD 要求的硬核证据（绝不编造卡片里没有的数字或事实），供后续写简历时强制落地。
 
-请只输出合法 JSON 数组，每个元素对应一条候选经历：
-[
-  {{
-    "id": "卡片id",
-    "tier": "strong | borderline | skip",
-    "relevance_score": 0到10的整数,
-    "action_match_score": 0到10的整数,
-    "suggested_order_reason": "简明1句话理由（若strong写为何排前；若borderline/skip写为何不建议优先放）"
-  }}
-]
+请只输出合法 JSON 对象（不要输出多余解释）：
+{{
+  "jd_core_requirements": [
+    "核心能力要求1（简洁具体）",
+    "核心能力要求2",
+    "核心能力要求3"
+  ],
+  "evaluations": [
+    {{
+      "id": "卡片id",
+      "tier": "strong | borderline | skip",
+      "relevance_score": 0到10的整数,
+      "action_match_score": 0到10的整数,
+      "matched_requirements": ["该经历能直接证明的 JD 核心能力要求（从上面列表选取）"],
+      "must_include_evidence": "1句来自该卡片真实事实的必写硬核证据（若 skip 可留空）",
+      "suggested_order_reason": "简明1句话理由（写清证明了哪项JD能力；若borderline/skip写为何不建议优先放）"
+    }}
+  ]
+}}
 
 【目标岗位 JD】
 {jd_text}
@@ -135,15 +145,34 @@ def score_and_tier_experiences(
 """
     res = call_llm(
         prompt=prompt,
-        system_prompt="你是严谨客观的简历选品评估器，能识破表面关键词伪相关，只输出合法 JSON。",
+        system_prompt="你是严谨客观的简历选品与证据映射评估器，能拆解 JD 核心能力并识破伪相关，只输出合法 JSON。",
         provider=provider,
         temperature=0.1,
     )
-    match = re.search(r"\[.*\]", res["text"], re.S)
-    if not match:
-        raise ValueError(f"Selector 未返回有效 JSON 数组：\n{res['text'][:400]}")
-    eval_list = json.loads(match.group())
-    eval_map = {item["id"]: item for item in eval_list}
+    raw_text = res["text"].strip()
+    jd_core_requirements: list[str] = []
+    eval_list: list[dict] = []
+
+    # 优先解析 V1.6 结构化对象 {"jd_core_requirements": [...], "evaluations": [...]}，兼容旧版纯 JSON 数组 [...]
+    obj_match = re.search(r"\{.*\}", raw_text, re.S)
+    arr_match = re.search(r"\[.*\]", raw_text, re.S)
+    parsed_ok = False
+    if obj_match:
+        try:
+            parsed_obj = json.loads(obj_match.group())
+            if isinstance(parsed_obj, dict) and isinstance(parsed_obj.get("evaluations"), list):
+                jd_core_requirements = [
+                    str(r).strip() for r in parsed_obj.get("jd_core_requirements", []) if str(r).strip()
+                ][:6]
+                eval_list = parsed_obj["evaluations"]
+                parsed_ok = True
+        except Exception:
+            parsed_ok = False
+    if not parsed_ok:
+        if not arr_match:
+            raise ValueError(f"Selector 未返回有效 JSON：\n{raw_text[:400]}")
+        eval_list = json.loads(arr_match.group())
+    eval_map = {item["id"]: item for item in eval_list if isinstance(item, dict) and item.get("id")}
 
     ranked = []
     for c in candidate_cards:
@@ -153,12 +182,16 @@ def score_and_tier_experiences(
             "tier": "borderline",
             "relevance_score": 5,
             "action_match_score": 5,
+            "matched_requirements": [],
+            "must_include_evidence": "",
             "suggested_order_reason": "未返回评估详情，归入备选由人工确认。",
         })
         tier = ev.get("tier", "borderline")
         reason = ev.get("suggested_order_reason", "")
         rel_score = float(ev.get("relevance_score", 5))
         act_score = float(ev.get("action_match_score", 5))
+        matched_reqs = [str(r).strip() for r in (ev.get("matched_requirements") or []) if str(r).strip()]
+        must_ev = str(ev.get("must_include_evidence") or "").strip()
         is_core = bool(m.get("is_core", False))
 
         # 1. 命中历史 not_for 偏好 -> 降级为 skip 并明示原因
@@ -179,6 +212,8 @@ def score_and_tier_experiences(
             "relevance_score": rel_score,
             "action_match_score": act_score,
             "effective_score": effective_score,
+            "matched_requirements": matched_reqs,
+            "must_include_evidence": must_ev,
             "reason": reason,
             "file_path": c["file_path"],
             "meta": m,
@@ -188,21 +223,22 @@ def score_and_tier_experiences(
     tier_rank = {"strong": 0, "borderline": 1, "skip": 2}
     ranked.sort(key=lambda x: (tier_rank.get(x["tier"], 1), -x["effective_score"]))
 
-    # 3 类分桶智能默认勾选（1.正式实习 2.项目与科研 3.个人实践/商业与自媒体，总计最多 6 条）：
-    # - 正式实习（internship）保底勾选最相关的前 2 段（不垂直也提炼可迁移能力）；
-    # - 个人实践（practice/campus，如电商运营、自媒体）与项目科研（project/research）同台按相关性竞争，
-    #   且若存在高相关个人实践且总名额未满时确保不被埋没，充实填满一页 A4 纸！
+    # V1.6 动态 3–5 段精挑策略（宁可 3–5 段写透，绝不机械凑满 6 段写浅！）：
+    # 1) 剔除 skip / not_for / 非强相关 campus 杂活；
+    # 2) 优先入选全部 strong 强相关经历（上限 5 段）；
+    # 3) 正式实习（internship）动态保底至少 1 段（证明职场靠谱度与可迁移执行力）；
+    #    仅当第 2 段正式实习也是 strong 或 effective_score >= 6.5 时才自动选入第 2 段；
+    # 4) 仅当当前总数 < 4 时，才按高分顺位从 borderline 补足到 4 段（保证一页 A4 丰满而不塞弱相关杂项）。
     for item in ranked:
         item["selected"] = False
+        item["depth_budget"] = "concise"
 
-    # 正式实习（internship）：仅从非 skip 且未命中 not_for 的候选中保底勾选前 2 段，绝不强行勾入已判为 skip 的无关实习
     eligible_interns = [
         x for x in ranked
         if x["category"] == "internship"
         and x.get("tier") != "skip"
         and "[命中已记住偏好" not in x["reason"]
     ]
-    # 非正式实习的项目/实践/校园经历：绝不为了凑满 6 条而强行拉入 skip 或非强相关的校园杂活干扰经历！
     eligible_non_interns = [
         x for x in ranked
         if x["category"] != "internship"
@@ -212,27 +248,74 @@ def score_and_tier_experiences(
     ]
 
     picked_ids: set[str] = set()
-    # 1) 先保底勾选最相关的 2 段正式实习
-    for it in eligible_interns[:2]:
-        it["selected"] = True
-        picked_ids.add(it["id"])
-    # 2) 再从项目 + 个人实践中按相关性高分顺位补足至 6 条
+    max_auto_cards = 5
+    min_target_cards = 4
+
+    # Step A: 若存在合规正式实习，先保底留出最强的 1 段实习（若第 2 段实习也强相关/高分 >= 6.5 则一并纳入）
+    if eligible_interns:
+        eligible_interns[0]["selected"] = True
+        picked_ids.add(eligible_interns[0]["id"])
+        if len(eligible_interns) >= 2 and (
+            eligible_interns[1].get("tier") == "strong" or eligible_interns[1].get("effective_score", 0) >= 6.5
+        ):
+            eligible_interns[1]["selected"] = True
+            picked_ids.add(eligible_interns[1]["id"])
+
+    # Step B: 纳入全部 strong 强相关项目/实践（总数不超过 5 段）
     for it in eligible_non_interns:
-        if len(picked_ids) >= 6:
+        if len(picked_ids) >= max_auto_cards:
             break
-        it["selected"] = True
-        picked_ids.add(it["id"])
-    # 3) 若项目/实践不足导致总数仍小于 6，再用剩余实习补足
-    for it in eligible_interns[2:]:
-        if len(picked_ids) >= 6:
+        if it.get("tier") == "strong":
+            it["selected"] = True
+            picked_ids.add(it["id"])
+
+    # Step C: 若已入选数量仍不足 4 段，从 borderline 非实习（再及剩余实习）中按高分补足至 4 段即止，绝不硬凑 6 段！
+    for it in eligible_non_interns:
+        if len(picked_ids) >= min_target_cards:
             break
-        it["selected"] = True
-        picked_ids.add(it["id"])
+        if it["id"] not in picked_ids:
+            it["selected"] = True
+            picked_ids.add(it["id"])
+    for it in eligible_interns:
+        if len(picked_ids) >= min_target_cards:
+            break
+        if it["id"] not in picked_ids:
+            it["selected"] = True
+            picked_ids.add(it["id"])
+
+    # Step D: 动态分配篇幅预算（deep = 重点写透 2–3 条高密度 Bullet；concise = 精炼 1–2 条紧扣迁移能力）
+    selected_ranked = [x for x in ranked if x["selected"]]
+    deep_cap = 3 if len(selected_ranked) <= 4 else 2
+    deep_assigned = 0
+    for item in selected_ranked:
+        if item["tier"] == "strong" and deep_assigned < deep_cap:
+            item["depth_budget"] = "deep"
+            deep_assigned += 1
+    # 若没有任何 strong（如纯跨行投递），则把排名最靠前的 2 段设为 deep
+    if deep_assigned == 0:
+        for item in selected_ranked[:2]:
+            item["depth_budget"] = "deep"
+
+    evidence_matrix = [
+        {
+            "id": item["id"],
+            "title": item["title"],
+            "category": item["category"],
+            "tier": item["tier"],
+            "depth_budget": item["depth_budget"],
+            "matched_requirements": item["matched_requirements"],
+            "must_include_evidence": item["must_include_evidence"],
+            "reason": item["reason"],
+        }
+        for item in selected_ranked
+    ]
 
     stats = {k: v for k, v in res.items() if k != "text"}
     return {
         "education": education_cards,
         "candidates": ranked,
+        "jd_core_requirements": jd_core_requirements,
+        "evidence_matrix": evidence_matrix,
     }, stats
 
 
