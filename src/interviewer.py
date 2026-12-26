@@ -42,20 +42,33 @@ def check_jd_eligibility(
         for c in (education_cards or [])
     )
 
-    # 1. 毕业届别核验（精准区分硬门槛 vs “优先/毕业年份不限”等软偏好，避免误报！）
+    # 1. 毕业届别核验（精准区分硬门槛 vs “优先/毕业年份不限”等软偏好，并支持“2025届–2027届”年份区间展开！）
     no_cohort_limit = bool(re.search(r"毕业年份不限|届别不限|不限届别|毕业时间不限|年级不限", jd))
     jd_hard_cohorts: set[int] = set()
     if not no_cohort_limit:
+        # 先展开届别区间（如 "2025届–2027届" / "2025-2027届" -> {2025, 2026, 2027}）
+        range_spans: list[tuple[int, int]] = []
+        for rm in re.finditer(r"(202[4-9])\s*届?\s*[-–—至到~]\s*(202[4-9])\s*届?", jd):
+            y1, y2 = int(rm.group(1)), int(rm.group(2))
+            range_spans.append((rm.start(), rm.end()))
+            tail = jd[rm.end(): rm.end() + 10]
+            if re.search(r"^(?:[\u4e00-\u9fa5]{0,4})?(?:优先|加分|更佳)", tail):
+                continue
+            for yr in range(min(y1, y2), max(y1, y2) + 1):
+                jd_hard_cohorts.add(yr)
+
         for m in re.finditer(
             r"(202[5-9])\s*(?:届|年(?:全日制)?(?:应届|毕业))|(?:class\s+of\s+)(202[5-9])|(?<!\d)(2[5-9])\s*届",
             jd,
             re.IGNORECASE,
         ):
+            if any(rs <= m.start() < re_ for rs, re_ in range_spans):
+                continue
             raw_y = m.group(1) or m.group(2) or m.group(3)
             yr = int(raw_y) if len(raw_y) == 4 else 2000 + int(raw_y)
             tail = jd[m.end(): m.end() + 10]
-            # 若紧跟“优先 / 加分 / 佳 / 均可”，属于软加分项而非硬门槛，不发硬拦截预警
-            if re.search(r"^(?:[\u4e00-\u9fa5]{0,4})?(?:优先|加分|更佳|均可)", tail):
+            # 若紧跟“优先 / 加分 / 佳”，属于软加分项而非硬门槛，不发硬拦截预警
+            if re.search(r"^(?:[\u4e00-\u9fa5]{0,4})?(?:优先|加分|更佳)", tail):
                 continue
             jd_hard_cohorts.add(yr)
 

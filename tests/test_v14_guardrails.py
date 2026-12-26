@@ -279,6 +279,36 @@ def test_v141_soft_preferences_not_flagged_as_hard_eligibility_blocks():
     print("PASS: V1.4.1 #4 soft preferences and optional degrees not falsely flagged")
 
 
+def test_v142_mixed_right_and_wrong_source_tags_caught():
+    md = (
+        "## 个人简介\n\n具备跨境电商实践经验，能够围绕真实业务指标完成选品优化与落地推进。\n\n"
+        "## 项目与实践经历\n\n"
+        "**TikTok Shop 跨境电商运营** | 2025.03–2025.06 [溯源: exp_b_tiktok, exp_a_bilibili]\n\n"
+        "- 2 个月成交 58 单、GMV 达 2,100 美元，单条视频获 62 万播放。"
+    )
+    audit = tailor.verify_anti_hallucination(md, [SAMPLE_CARD_A, SAMPLE_CARD_B])
+    assert not audit["zero_hallucination_pass"], f"Mixed right+wrong tag must be caught: {audit}"
+    assert any("62 万" in x for x in audit["hallucinated_numbers"]), audit
+    assert any("溯源标签错贴" in c for c in audit["hallucinated_claims"]), audit
+    print("PASS: V1.4.2 #1 mixed right+wrong [溯源] tags caught")
+
+
+def test_v142_cohort_range_2025_to_2027_accepts_2026():
+    edu_cards = [{"meta": {"title": "香港大学 硕士", "period": "2025.09–2026.11"}, "body": "MSc 2025.09-2026.11"}]
+    jd_range = "文化科技实习生：2025届–2027届均可申请。"
+    warns = check_jd_eligibility(jd_range, edu_cards)
+    assert warns == [], f"2025-2027 range should accept 2026 cohort: {warns}"
+    print("PASS: V1.4.2 #2 cohort range 2025-2027 accepts 2026")
+
+
+def test_v142_relative_redirect_urls_filtered_and_unwrapped():
+    from src.research import _resolve_clean_search_url
+    assert _resolve_clean_search_url("/go/v1/abc?x=1") == ""
+    assert _resolve_clean_search_url("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.artron.com.cn%2Fnews") == "https://www.artron.com.cn/news"
+    assert _resolve_clean_search_url("https://www.artron.com.cn/job") == "https://www.artron.com.cn/job"
+    print("PASS: V1.4.2 #3 relative redirect URLs filtered & wrapped URLs unwrapped")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -293,4 +323,7 @@ if __name__ == "__main__":
     test_v141_ephemeral_skill_in_v1_tailor_not_false_positive()
     test_v141_mixed_valid_and_fake_url_same_line_blocked()
     test_v141_soft_preferences_not_flagged_as_hard_eligibility_blocks()
-    print("\nALL 13 V1.4.1 REGRESSION TESTS PASSED!")
+    test_v142_mixed_right_and_wrong_source_tags_caught()
+    test_v142_cohort_range_2025_to_2027_accepts_2026()
+    test_v142_relative_redirect_urls_filtered_and_unwrapped()
+    print("\nALL 16 V1.4.2 REGRESSION TESTS PASSED!")

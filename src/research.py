@@ -11,6 +11,7 @@ AI PM 核心设计：
 import json
 import re
 from datetime import datetime
+from urllib.parse import parse_qs, unquote, urlparse
 from ddgs import DDGS
 from src.llm_client import call_llm
 
@@ -64,18 +65,39 @@ INTEL_DISCLAIMER_BANNER = (
 )
 
 
+def _resolve_clean_search_url(href: str) -> str:
+    """解析并过滤搜索引擎返回的相对跳转链接（如 /go/v1/...）与包装重定向，确保只保留真实 http(s) 来源 URL。"""
+    u = (href or "").strip()
+    if not u:
+        return ""
+    if u.startswith("//"):
+        u = "https:" + u
+    parsed = urlparse(u)
+    if parsed.scheme in ("http", "https"):
+        qs = parse_qs(parsed.query)
+        for key in ("uddg", "u", "url", "target"):
+            if qs.get(key):
+                inner = unquote(qs[key][0]).strip()
+                if inner.startswith(("http://", "https://")):
+                    return inner
+        if parsed.netloc:
+            return u
+    return ""
+
+
 def _ddgs_text_once(query: str, max_results: int = 4) -> list[dict]:
     with DDGS() as ddgs:
         raw = list(ddgs.text(query, max_results=max_results))
-    return [
-        {
-            "title": item.get("title", ""),
-            "url": item.get("href", ""),
-            "snippet": item.get("body", ""),
-        }
-        for item in raw
-        if item.get("href")
-    ]
+    cleaned = []
+    for item in raw:
+        real_url = _resolve_clean_search_url(item.get("href", ""))
+        if real_url:
+            cleaned.append({
+                "title": item.get("title", ""),
+                "url": real_url,
+                "snippet": item.get("body", ""),
+            })
+    return cleaned
 
 
 def web_search(query: str, max_results: int = 4) -> dict:

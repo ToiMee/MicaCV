@@ -122,8 +122,12 @@ def _match_header_card_ids(line: str, source_cards: list[dict]) -> tuple[list[st
         for cid in re.split(r"[,，、\s]+", grp.strip())
         if cid
     ]
-    if title_cids and tag_cids and not (set(title_cids) & set(tag_cids)):
-        return title_cids, f"溯源标签错贴({','.join(tag_cids)}≠{','.join(title_cids)})"
+    extra_foreign_tags = [
+        cid for cid in tag_cids
+        if cid not in title_cids and not cid.startswith("ephemeral_") and cid != "domain_profile"
+    ]
+    if title_cids and extra_foreign_tags:
+        return title_cids, f"溯源标签错贴({','.join(extra_foreign_tags)}≠{','.join(title_cids)})"
     if title_cids:
         return title_cids, ""
     if tag_cids:
@@ -291,8 +295,12 @@ def verify_anti_hallucination(
                         for cid in re.split(r"[,，、\s]+", grp.strip())
                         if cid
                     ]
-                    if current_entry_cids and not (set(current_entry_cids) & set(tag_cids)):
-                        msg = f"溯源标签错贴({','.join(tag_cids)}≠{','.join(current_entry_cids)})"
+                    extra_foreign = [
+                        cid for cid in tag_cids
+                        if cid not in current_entry_cids and not cid.startswith("ephemeral_") and cid != "domain_profile"
+                    ]
+                    if current_entry_cids and extra_foreign:
+                        msg = f"溯源标签错贴({','.join(extra_foreign)}≠{','.join(current_entry_cids)})"
                         if msg not in hallucinated_claims:
                             hallucinated_claims.append(msg)
                         active_cids = current_entry_cids
