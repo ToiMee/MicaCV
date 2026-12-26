@@ -315,6 +315,7 @@ def export_resume_pdf(
         )
         with tempfile.TemporaryDirectory(dir=str(output_pdf_path.parent)) as tmp_dir:
             html_file = Path(tmp_dir) / "resume.html"
+            profile_dir = Path(tmp_dir) / "chrome_profile"
             html_file.write_text(html_s, encoding="utf-8")
             cmd = [
                 browser,
@@ -323,13 +324,25 @@ def export_resume_pdf(
                 "--no-sandbox",
                 "--no-first-run",
                 "--disable-extensions",
+                "--disable-crash-reporter",
+                "--disable-background-networking",
                 "--no-pdf-header-footer",
+                f"--user-data-dir={profile_dir}",
                 f"--print-to-pdf={output_pdf_path}",
                 html_file.as_uri(),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
-            if proc.returncode != 0 or not output_pdf_path.exists():
-                raise RuntimeError(f"PDF 渲染失败 (code={proc.returncode}): {proc.stderr[:300]}")
+            last_exc = None
+            for _attempt in range(2):
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=50)
+                    if proc.returncode == 0 and output_pdf_path.exists():
+                        last_exc = None
+                        break
+                    last_exc = RuntimeError(f"PDF 渲染失败 (code={proc.returncode}): {proc.stderr[:300]}")
+                except subprocess.TimeoutExpired as te:
+                    last_exc = te
+            if last_exc is not None:
+                raise last_exc
         rd = PdfReader(str(output_pdf_path))
         return len(rd.pages), sum(len(p.extract_text() or "") for p in rd.pages)
 
