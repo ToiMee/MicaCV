@@ -642,6 +642,7 @@ def tailor_resume_md(
     interests_text: str = "",
     jd_core_requirements: list[str] | None = None,
     evidence_matrix: list[dict] | None = None,
+    include_exemplars: bool = True,
 ) -> dict:
     """
     执行 Step 4：基于双轴标杆范式 + 团队情报 + 唯一事实库，生成 Markdown 定制简历与顾问批注，
@@ -674,7 +675,7 @@ def tailor_resume_md(
         domain_focus=domain_focus,
         has_direct_internship=has_direct_internship,
         language=language,
-        include_exemplars=True,
+        include_exemplars=include_exemplars,
     )
     truth_ledger = _format_cards_as_truth_ledger(all_source_cards)
     evidence_block = _format_evidence_matrix_block(jd_core_requirements, evidence_matrix)
