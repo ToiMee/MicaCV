@@ -205,18 +205,38 @@ def _unit_compatible_in_source(num_core: str, unit_raw: str, source_corpus: str)
     return False
 
 
+_NEG_BOUNDARY_LINE_RE = re.compile(
+    r"(?:没有|未独立|未曾|未能|未做|未直接|未涉及|不含|不可声称|不能声称|非随机对照|未作归因|仅限|仅中文|no\s+\w+\s+tutorial|cannot\s+claim|not\s+responsible\s+for)",
+    re.IGNORECASE,
+)
+
+# 常见明确否定边界 -> 若原卡片明确声明“没有/未做”，则简历对应卡片块绝不可写入该声明
+_NEG_BOUNDARY_CONTRADICTIONS = [
+    (re.compile(r"没有英文教程|无英文教程|仅中文.*说明", re.IGNORECASE), re.compile(r"English\s+(?:tutorial|reproducibility\s+notes?|manual|guide)|英文教程|英文操作说明", re.IGNORECASE), "英文教程/英文操作说明"),
+    (re.compile(r"不能声称.*A/B|非随机对照", re.IGNORECASE), re.compile(r"(?<!非)A/B\s*(?:test|testing|实验|试验|测试)", re.IGNORECASE), "A/B实验"),
+    (re.compile(r"未(?:直接)?(?:与|向)?供应商沟通|无供应商沟通", re.IGNORECASE), re.compile(r"supplier\s+communication|供应商沟通", re.IGNORECASE), "供应商沟通"),
+    (re.compile(r"未独立讲解|未扫描文物|未修复", re.IGNORECASE), re.compile(r"独立讲解|三维扫描|文物修复|independently\s+(?:guided|restored|scanned)", re.IGNORECASE), "未授权文物操作"),
+]
+
+
 def _format_cards_as_truth_ledger(cards: list[dict]) -> str:
-    """将入选的本地原子卡片拼接为结构化唯一事实源（Truth Ledger）。"""
+    """将入选的本地原子卡片拼接为结构化唯一事实源（Truth Ledger），并高亮卡片中的明确否定边界。"""
     blocks = []
     for idx, c in enumerate(cards, 1):
         m = c["meta"]
+        body_lines = []
+        for ln in str(c["body"]).splitlines():
+            if _NEG_BOUNDARY_LINE_RE.search(ln):
+                body_lines.append(f"{ln}  [⚠️ 明确否定边界 — 严禁违背或扩写]")
+            else:
+                body_lines.append(ln)
         blocks.append(
             f"### [卡片 {idx} | id={m['id']}]\n"
             f"- 标题: {m.get('title')}\n"
             f"- 分类: {m.get('category')} | 机构: {m.get('org')} | 角色: {m.get('role')} | 时间: {m.get('period')}\n"
             f"- 已核实技能 (verified_skills): {m.get('verified_skills', [])}\n"
             f"- 已核实数字 (verified_metrics): {m.get('verified_metrics', [])}\n"
-            f"- 原始事实正文:\n{c['body']}\n"
+            f"- 原始事实正文:\n" + "\n".join(body_lines) + "\n"
         )
     return "\n".join(blocks)
 
@@ -236,6 +256,7 @@ def verify_anti_hallucination(
     tailored_full_md: str,
     source_cards: list[dict],
     all_vault_cards: list[dict] | None = None,
+    language: str = "ZH",
 ) -> dict:
     """
     确定性反幻觉 Diff 校验器（0 大模型调用）：
@@ -398,6 +419,15 @@ def verify_anti_hallucination(
                 msg = f"因果混淆(随机森林用于预测而非识别服务缺口:{rf_conf.group(0)[:24]})"
                 if msg not in hallucinated_claims:
                     hallucinated_claims.append(msg)
+
+            # (d) V2.3 明确否定边界违背拦截（若卡片原文明确写了“没有/未/不能声称...”，正文绝不可反向扩写）
+            for neg_pat, contra_pat, neg_label in _NEG_BOUNDARY_CONTRADICTIONS:
+                if neg_pat.search(line_corpus) and contra_pat.search(clean_ln):
+                    # 若正文该行本身也明确写了否定（如“非随机对照，不作A/B结论”），放行
+                    if not re.search(r"非随机|不作|未做|without|no\s+formal", clean_ln, re.IGNORECASE):
+                        msg = f"违背卡片否定边界(原卡明确无{neg_label})"
+                        if msg not in hallucinated_claims:
+                            hallucinated_claims.append(msg)
         else:
             # 个人简介区同样拦截将“参与运营/协助”的某卡片夸大为“独立运营该业务”
             for own_m in OWNERSHIP_ESCALATION_RE.finditer(clean_ln):
@@ -458,6 +488,15 @@ def verify_anti_hallucination(
     for bw in UNGROUNDED_METHOD_BUZZWORDS:
         if bw.lower() in body_lower and bw.lower() not in full_ev_low:
             msg = f"无依据方法论套词({bw})"
+            if msg not in hallucinated_claims:
+                hallucinated_claims.append(msg)
+
+    # 6. V2.3 英文简历全篇语言一致性校验（0 LLM 成本）：EN 简历正文剥离 [溯源: ...] 后绝不允许残留中文字符！
+    if str(language).upper() == "EN":
+        cjk_leaks = re.findall(r"[\u4e00-\u9fff]{2,}", clean_body)
+        if cjk_leaks:
+            sample = "、".join(dict.fromkeys(cjk_leaks[:4]))
+            msg = f"中英混杂(英文简历正文残留中文:{sample})"
             if msg not in hallucinated_claims:
                 hallucinated_claims.append(msg)
 
@@ -612,7 +651,11 @@ def _auto_repair_hard_hallucinations(
     cur_missing = _find_missing_selected_cards(cur_body, req_cards) if req_cards else []
     cur_missing_ev = _find_missing_key_evidence(cur_body, evidence_matrix, source_cards)
     truth_ledger = _format_cards_as_truth_ledger(source_cards)
-    lang_note = "保持原中文结构与流畅度" if language.upper() == "ZH" else "Keep original English structure and crispness"
+    lang_note = (
+        "保持原中文结构与流畅度"
+        if language.upper() == "ZH"
+        else "ALL text in the resume body (headings, org names, degree names, project titles, bullets, skills) MUST be 100% natural English with ZERO Chinese characters outside `[溯源: ...]` tags"
+    )
 
     for _ in range(max_rounds):
         if cur_guard["zero_hallucination_pass"] and not cur_missing and not cur_missing_ev:
@@ -663,7 +706,7 @@ def _auto_repair_hard_hallucinations(
         min_acceptable_len = max(80, int(len(cur_body.strip()) * 0.5))
         if len(cand_body) < min_acceptable_len:
             continue
-        cand_guard = verify_anti_hallucination(cand_body, source_cards, all_vault_cards=all_vault_cards)
+        cand_guard = verify_anti_hallucination(cand_body, source_cards, all_vault_cards=all_vault_cards, language=language)
         cand_missing = _find_missing_selected_cards(cand_body, req_cards) if req_cards else []
         cand_missing_ev = _find_missing_key_evidence(cand_body, evidence_matrix, source_cards)
         cur_score = cur_guard["hallucination_count"] * 10 + len(cur_missing) * 5 + len(cur_missing_ev) * 2
@@ -788,7 +831,14 @@ def tailor_resume_md(
     lang_instruction = (
         "请使用专业、地道的**中文**撰写简历（保留必要英文技术专有名词）。顾问批注标题必须严格使用 `## 🧭 MicaCV 顾问批注区`。"
         if language.upper() == "ZH"
-        else "Write the resume in crisp, ATS-friendly **English** using strong action verbs (Google XYZ style). Use exact heading `## 🧭 MicaCV Advisor Notes` for the bottom notes section."
+        else (
+            "CRITICAL ENGLISH-ONLY REQUIREMENT: Write the ENTIRE resume body in crisp, idiomatic, ATS-friendly **English** "
+            "(Google XYZ style). You MUST translate ALL Chinese university names, organization names, degree titles, project titles, "
+            "role titles, bullet points, and skills from the Truth Ledger into accurate English. "
+            "**ZERO Chinese characters are permitted anywhere in the resume body outside `[溯源: ...]` tags!** "
+            "Use exact English headings: `## Profile`, `## Education`, `## Internship Experience`, `## Projects & Practice`, `## Skills`, "
+            "and `## 🧭 MicaCV Advisor Notes` for the bottom advisor section."
+        )
     )
 
     prompt = f"""你是 MicaCV 零幻觉定制简历架构师。请严格基于下方【唯一事实库（Truth Ledger）】，结合【目标岗位 JD】、【团队隐性偏好情报】与【双轴标杆范式】，输出一份**一页纸密度、纯净可直接微调的 Markdown 定制简历**。
@@ -806,7 +856,9 @@ def tailor_resume_md(
    - **按岗位受众翻译表达视角与语义边界红线（拒绝堆砌黑话与失真夸大）**：
      - 面向管培生、产品、运营、市场、商分等非纯研发岗写 AI/数据项目时，**每段经历必须回答“这段证明了候选人适合目标 JD 的哪项核心能力？”**，突出“发现业务痛点 → 方案取舍与推进 → 可验证业务/效率结果”的解决思路，而非罗列技术架构与模型术语；
      - **保高价值结果与业务说服力铁律（宁可少砍高价值细节，也绝不为求短而“失血”）**：为了控制在 1 页纸或缩短句长时，**只删过程铺垫与冗余虚词，绝对不能砍掉最具业务/决策价值的核心结果与本岗锁定事实锚点**（例如总覆盖人数、总成交额、核心盲区数量或基线降幅）；核心 `deep` 经历须把“痛点 → 具体做法 → 业务价值/可验证产出”写扎实，不要过度缩成干瘪的一句话；
-     - **严守职责、模拟、因果与方法论边界**：原库写“参与/协助/在他人带领下”时绝不可写成“独立运营/全权负责/independently operated”；小组合作项目须写明个人分工（如“负责建模与验证”）；原库写“模拟/测算覆盖”时绝不可写成“实际覆盖/已覆盖”；**严禁混淆不同分析阶段的方法与结论（如原库用随机森林预测租金负担、另用 15 分钟步行圈与 Greedy MCLP 识别社区服务缺口，绝不可写成“用随机森林识别服务缺口”）**；**严禁把 JD 里候选人原库从未实际做过的方法论黑话（如“漏斗拆解”“A/B实验体系”）生搬硬套进个人简介或正文**；量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
+     - **严守职责、模拟、因果、否定边界与方法论边界**：
+       - 严格遵守事实库中所有标有 `[⚠️ 明确否定边界]` 的声明（例如卡片写明“没有英文教程”“未直接向供应商沟通”“非随机对照/不能声称A/B实验”“未做流程文档交付”时，**绝对不可反向扩写或捏造该交付物**！）；
+       - 原库写“参与/协助/在他人带领下”时绝不可写成“独立运营/全权负责/independently operated”；小组合作项目须写明个人分工（如“负责建模与验证”）；原库写“模拟/测算覆盖”时绝不可写成“实际覆盖/已覆盖”；**严禁混淆不同分析阶段的方法与结论（如原库用随机森林预测租金负担、另用 15 分钟步行圈与 Greedy MCLP 识别社区服务缺口，绝不可写成“用随机森林识别服务缺口”）**；**严禁把 JD 里候选人原库从未实际做过的方法论黑话（如“漏斗拆解”“A/B实验体系”）生搬硬套进个人简介或正文**；量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
    - 当前求职类型为 **{"实习生岗位（侧重快速上手、执行靠谱度、实操作品与可迁移潜力）" if job_type == "intern" else "正式全职岗位（侧重业务闭环、量化产出与独立负责深度）"}**。
    - 如果事实库中包含 `exp_00_domain_profile`（用户主动采访补充的行业体验/游戏理解等真实积累），请自然融入「个人简介」或对应模块，增强团队贴合度。
 5. {lang_instruction}
@@ -843,15 +895,24 @@ def tailor_resume_md(
 {truth_ledger}
 """
 
+    sys_prompt = (
+        "你是绝对忠实于事实的顶级简历重构顾问，擅长 Google XYZ 写法，绝不编造任何不存在的数字、硬技能或违背卡片否定边界的交付物。"
+        if language.upper() == "ZH"
+        else (
+            "You are an elite, strictly factual English resume architect (Google XYZ style). "
+            "Output 100% idiomatic English for the entire resume body (translating all Chinese org/university/project/role titles cleanly into English; "
+            "ZERO Chinese characters allowed outside `[溯源: ...]` tags). Never fabricate metrics, skills, or deliverables that contradict negative boundaries in the Truth Ledger."
+        )
+    )
     res = call_llm(
         prompt=prompt,
-        system_prompt="你是绝对忠实于事实的顶级简历重构顾问，擅长 Google XYZ 写法，绝不编造任何不存在的数字或硬技能。",
+        system_prompt=sys_prompt,
         provider=provider,
         temperature=0.2,
     )
     stats = {k: v for k, v in res.items() if k != "text"}
     body_md, notes_md = _split_resume_and_advisor_notes(res["text"])
-    guardrail = verify_anti_hallucination(body_md, all_source_cards, all_vault_cards=eff_vault_cards)
+    guardrail = verify_anti_hallucination(body_md, all_source_cards, all_vault_cards=eff_vault_cards, language=language)
     missing_selected = _find_missing_selected_cards(body_md, selected_cards)
     missing_key_ev = _find_missing_key_evidence(body_md, evidence_matrix, all_source_cards)
     repair_stats: list[dict] = []
@@ -939,7 +1000,7 @@ def refine_resume_with_critique(
         temperature=0.2,
     )
     refined_body = _split_resume_and_advisor_notes(res["text"])[0]
-    guardrail = verify_anti_hallucination(refined_body, source_cards, all_vault_cards=all_vault_cards)
+    guardrail = verify_anti_hallucination(refined_body, source_cards, all_vault_cards=all_vault_cards, language=language)
     req_exp_cards = [
         c for c in source_cards
         if c["meta"].get("category") not in {"education", "domain_profile", "interests"}

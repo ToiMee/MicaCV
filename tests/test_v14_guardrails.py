@@ -856,6 +856,82 @@ def test_v22_structured_eligibility_and_or_and_three_states():
     print("PASS: V2.2 structured eligibility engine (AND/OR + PASS / FAIL / NEEDS_CONFIRMATION)")
 
 
+def test_v23_campus_evidence_not_banned_and_requirement_coverage_selected():
+    fake_cards = [
+        {"file_path": "i1.md", "body": "硬件测试120台", "meta": {"id": "int1", "title": "硬件质量测试实习", "category": "internship", "org": "C", "role": "助理", "is_core": False, "not_for": [], "verified_skills": ["Python"], "verified_metrics": ["120台"]}},
+        {"file_path": "p1.md", "body": "pytest 17项", "meta": {"id": "p1", "title": "桌面回归测试", "category": "project", "org": "个人", "role": "开发", "is_core": False, "not_for": [], "verified_skills": ["Python"], "verified_metrics": ["17项"]}},
+        {"file_path": "p2.md", "body": "智能盆栽", "meta": {"id": "p2", "title": "智能盆栽监测", "category": "project", "org": "高校", "role": "成员", "is_core": False, "not_for": [], "verified_skills": ["Python"], "verified_metrics": ["1240条"]}},
+        {"file_path": "c1.md", "body": "4次实验课设备支持与1页中文操作说明", "meta": {"id": "c_doc", "title": "实验室设备支持", "category": "campus", "org": "高校", "role": "协助员", "is_core": False, "not_for": [], "verified_skills": ["操作说明"], "verified_metrics": ["4次", "1页"]}},
+        {"file_path": "c2.md", "body": "运动会搬水", "meta": {"id": "c_noise", "title": "运动会后勤志愿", "category": "campus", "org": "高校", "role": "志愿者", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+        {"file_path": "p3.md", "body": "其他项目", "meta": {"id": "p3", "title": "嵌入式串口小工具", "category": "project", "org": "个人", "role": "开发", "is_core": False, "not_for": [], "verified_skills": ["C"], "verified_metrics": []}},
+        {"file_path": "p4.md", "body": "其他项目2", "meta": {"id": "p4", "title": "示波器脚本", "category": "project", "org": "个人", "role": "开发", "is_core": False, "not_for": [], "verified_skills": ["Python"], "verified_metrics": []}},
+    ]
+    mock_obj = (
+        '{"jd_core_requirements":["硬件测试日志","自动化回归","设备支持与操作文档"],'
+        '"evaluations":['
+        '{"id":"int1","tier":"strong","relevance_score":9,"action_match_score":9,"matched_requirements":["硬件测试日志"],"must_include_evidence":"测试120台传感器","must_include_anchors":["120"],"suggested_order_reason":"核心实习"},'
+        '{"id":"p1","tier":"strong","relevance_score":8,"action_match_score":8,"matched_requirements":["自动化回归"],"must_include_evidence":"17项pytest","must_include_anchors":["17"],"suggested_order_reason":"核心测试"},'
+        '{"id":"p2","tier":"borderline","relevance_score":6,"action_match_score":6,"matched_requirements":["硬件测试日志"],"must_include_evidence":"1240条读数","must_include_anchors":[],"suggested_order_reason":"辅助"},'
+        '{"id":"c_doc","tier":"borderline","relevance_score":6,"action_match_score":6,"matched_requirements":["设备支持与操作文档"],"must_include_evidence":"4次实验课协助与1页操作说明","must_include_anchors":["4次","1页"],"suggested_order_reason":"唯一文档证据"},'
+        '{"id":"c_noise","tier":"borderline","relevance_score":2,"action_match_score":2,"matched_requirements":[],"must_include_evidence":"","must_include_anchors":[],"suggested_order_reason":"无关杂活"},'
+        '{"id":"p3","tier":"borderline","relevance_score":5,"action_match_score":5,"matched_requirements":[],"must_include_evidence":"","must_include_anchors":[],"suggested_order_reason":"一般"},'
+        '{"id":"p4","tier":"borderline","relevance_score":5,"action_match_score":5,"matched_requirements":[],"must_include_evidence":"","must_include_anchors":[],"suggested_order_reason":"一般"}'
+        ']}'
+    )
+    with patch("src.selector.call_llm", return_value={"text": mock_obj, "model": "mock", "cost_usd": 0.0, "fallback_used": False}):
+        out, _ = selector.score_and_tier_experiences(fake_cards, "技术运营与文档支持实习生", provider="gemini-lite")
+    sel_ids = {c["id"] for c in out["candidates"] if c["selected"]}
+    assert "c_doc" in sel_ids, f"Relevant campus evidence covering uncovered JD req MUST be selected! Got {sel_ids}"
+    assert "c_noise" not in sel_ids, f"Irrelevant low-score campus noise must stay excluded! Got {sel_ids}"
+    print("PASS: V2.3 #1 campus evidence preserved via requirement-coverage pass while noise stays blocked")
+
+
+def test_v23_en_mixed_chinese_caught_and_clean_en_passes():
+    en_card = {
+        "meta": {"id": "exp_demo", "title": "模拟文创空间乙｜兼职内容助理", "category": "internship", "verified_skills": ["Figma"], "verified_metrics": ["8", "6"]},
+        "body": "- 产出 8 张活动海报与 6 条短视频。",
+    }
+    mixed_md = (
+        "## Profile\n\nDigital media arts senior with practical content creation experience.\n\n"
+        "## Internship Experience\n\n"
+        "**模拟文创空间乙｜兼职内容助理** | 2026.07–2026.08 [溯源: exp_demo]\n\n"
+        "- Produced 8 event posters and 6 short videos using Figma."
+    )
+    aud_bad = tailor.verify_anti_hallucination(mixed_md, [en_card], language="EN")
+    assert not aud_bad["zero_hallucination_pass"], f"Mixed Chinese in EN resume must be caught: {aud_bad}"
+    assert any("中英混杂" in c for c in aud_bad["hallucinated_claims"]), aud_bad
+
+    clean_en_md = (
+        "## Profile\n\nDigital media arts senior with practical content creation and visual design experience.\n\n"
+        "## Internship Experience\n\n"
+        "**Simulated Cultural Space B | Part-Time Content Assistant** | 2026.07–2026.08 [溯源: exp_demo]\n\n"
+        "- Produced 8 event posters and 6 short videos using Figma based on supervisor review."
+    )
+    aud_ok = tailor.verify_anti_hallucination(clean_en_md, [en_card], language="EN")
+    assert aud_ok["zero_hallucination_pass"], f"Clean EN resume (with [溯源] tag) falsely flagged: {aud_ok}"
+    print("PASS: V2.3 #2 EN language-consistency gate catches mixed Chinese & passes clean EN")
+
+
+def test_v23_negative_boundary_contradiction_caught():
+    neg_card = {
+        "meta": {"id": "exp_c_lab", "title": "Lab Equipment Support", "category": "campus", "verified_skills": ["Python"], "verified_metrics": ["4", "1"]},
+        "body": "- 4次基础实验课协助新生排查连接问题，整理1页中文操作说明。\n- 没有收费客户服务、没有英文教程或认证。",
+    }
+    ledger = tailor._format_cards_as_truth_ledger([neg_card])
+    assert "明确否定边界" in ledger
+
+    bad_md = (
+        "## Profile\n\nElectronics engineering graduate with hands-on troubleshooting and documentation experience.\n\n"
+        "## Projects & Practice\n\n"
+        "**Lab Equipment Support** | 2024.09–2024.12 [溯源: exp_c_lab]\n\n"
+        "- Supported 4 lab sessions and authored 1 English tutorial for onboarding new students."
+    )
+    aud_bad = tailor.verify_anti_hallucination(bad_md, [neg_card], language="EN")
+    assert not aud_bad["zero_hallucination_pass"], f"Contradicted negative boundary must be caught: {aud_bad}"
+    assert any("违背卡片否定边界" in c for c in aud_bad["hallucinated_claims"]), aud_bad
+    print("PASS: V2.3 #3 explicit negative-boundary highlighting & contradiction check")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -890,4 +966,7 @@ if __name__ == "__main__":
     test_v211_weekly_days_per_week_caught()
     test_v211_cantonese_proficiency_beginner_unknown_songs_vs_fluent()
     test_v22_structured_eligibility_and_or_and_three_states()
-    print("\nALL 33 V2.2 REGRESSION TESTS PASSED!")
+    test_v23_campus_evidence_not_banned_and_requirement_coverage_selected()
+    test_v23_en_mixed_chinese_caught_and_clean_en_passes()
+    test_v23_negative_boundary_contradiction_caught()
+    print("\nALL 36 V2.3 REGRESSION TESTS PASSED!")

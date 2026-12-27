@@ -2181,6 +2181,7 @@ if st.session_state["view_mode"] == "agent":
                     st.session_state["edited_resume_md"],
                     _live_source_cards,
                     all_vault_cards=list(cards) + _live_interest_cards + _live_ephemeral_cards,
+                    language=lang,
                 )
                 _export_locked = not _live_audit["zero_hallucination_pass"]
                 _override_export = False
