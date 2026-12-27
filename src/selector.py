@@ -115,7 +115,7 @@ def score_and_tier_experiences(
      - 社区活动用粤语解释规则、现场问答并核对 86 条登记记录 → 真实证明了「高频用户问答、信息核对与异常反馈」能力（可强迁移至知识库与服务支持岗）；
      - 实验课协助排查故障并整理 1 页操作说明、或文化馆开放日收集访客反馈转达馆员 → 真实证明了「一线问题记录、用户反馈传递与操作文档整理」能力！
    - 只要经历具备上述**有具体动作与产出支撑的可迁移证明**，必须如实给高 `action_match_score`（≥6–8）、将其填入对应 `matched_requirements`，并填写 1 句 `transfer_proof`（卡片具体动作 → 证明的岗位能力）、`must_include_evidence` 与 `must_include_anchors`；若无真实能力证明，`transfer_proof` 留空 `""`、`matched_requirements` 留空 `[]`。
-3. **正式实习单独看重职场迁移能力**：对于 `category == "internship"` 的正式实习经历，即使行业不完全垂直，也应客观评估其可迁移能力（如执行靠谱度、跨团队沟通、活动落地、结构化数据/文档整理），并在 `suggested_order_reason` 中点明可向目标岗迁移的能力点。
+3. **正式实习单独看重职场迁移能力（绝不因跨行业误删唯一实习！）**：对于 `category == "internship"` 的正式实习经历（如内容助理、零售运营、硬件测试），即使行业不垂直，通常也包含真实可迁移的职场动作（如现场签到问答、后台数据/评论记录、按审核流程协作、异常日志交接）。**只要存在这类可迁移职场动作，就必须评为 `borderline` 或 `strong`，并写清 `transfer_proof`、`must_include_evidence` 与 `must_include_anchors`，严禁仅因行业不同标为 `skip`**（只有命中 `not_for` 或完全无任何可迁移职场动作、打分 ≤ 2 时才可标 `skip`）。
 4. **商业/管培/运营/市场/产品岗优先「真实业务与市场闭环」**：若目标 JD 属于管培生、商业分析、运营、市场或产品方向，当候选人同时拥有「具备真实成交/用户增长/独立交付的产品或商业实践（如跨境电商店铺、自媒体账号增长、开源产品）」与「纯学术/纯科研课程实验」时，应优先把具备真实市场与用户反馈闭环的实践排在纯科研课程实验之前！
 5. **尊重 `is_core: true` 标记**：用户标为 `is_core: true` 的核心经历，在相关性合理的前提下应优先给高权重并解释如何排在前面。
 6. **每条命中需求的经历必须锁定「必写核心证据」与「1–2 个必保事实锚点」**：凡是 `matched_requirements` 非空的经历（无论 `strong` 还是提供唯一/可迁移证据的 `borderline`、`campus`），都必须从该卡片真实事实中提炼 1 句最能回答“为什么招你做本岗”的硬核证据（`must_include_evidence`），再从中抽出 1–2 个**卡片原文中真实存在**的具体锚点词/数量短语（`must_include_anchors`，最好带单位或核心名词，如 `["25.1万居民", "579个"]`、`["17项自动化检查"]`、`["3次开放日"]`、`["4次基础实验课", "一页中文设备使用说明"]`、`["58单", "2,100美元"]`）；仅 `skip` 或 `matched_requirements` 为空的卡片留空 `[]`。
@@ -300,13 +300,26 @@ def score_and_tier_experiences(
                 cov.add(req)
         return cov
 
-    # Pass 1: 正式实习保底 1 段（仅当具备基本迁移相关性 relevance>=4 或 strong 或命中 JD 需求）
-    if eligible_interns:
-        top_int = eligible_interns[0]
+    # Pass 1 (V3.1.1 关键实习保护): 保底 1 段有可迁移职场价值的正式实习，绝不因行业不垂直误删候选人的真实实习经历！
+    # 仅排除命中 not_for 或 0 职场可迁移价值的极低分实习（tier=='skip' 且 max(rel, act) < 3 且无需求/无 transfer_proof）
+    protected_interns = [
+        x for x in ranked
+        if x["category"] == "internship"
+        and "[命中已记住偏好" not in x["reason"]
+        and (
+            x.get("tier") != "skip"
+            or max(x.get("relevance_score", 0), x.get("action_match_score", 0)) >= 3
+            or bool(x.get("matched_requirements"))
+            or bool(x.get("transfer_proof"))
+        )
+    ]
+    if protected_interns:
+        top_int = protected_interns[0]
         if (
             top_int.get("tier") == "strong"
             or bool(top_int.get("matched_requirements"))
-            or top_int.get("relevance_score", 0) >= 4
+            or bool(top_int.get("transfer_proof"))
+            or max(top_int.get("relevance_score", 0), top_int.get("action_match_score", 0)) >= 3
         ):
             _select_card(top_int["id"])
 
@@ -350,9 +363,9 @@ def score_and_tier_experiences(
             break
         _select_card(it["id"])
 
-    # Pass 3b (V3.1): 若已选不足 4 段，纳入具备真实 JD 能力证明（matched_requirements 非空且 max(行业分, 动作迁移分)>=5.5，
-    # 或高动作迁移证明 action_match_score>=7 且有明确 transfer_proof + must_include_evidence）的卡片；
-    # 严守红线：0 需求命中且无高动作迁移证明的低分卡片绝不硬凑！
+    # Pass 3b (V3.1.1): 若已选不足 4 段，纳入具备真实 JD 能力证明（matched_requirements 非空且 max(行业分, 动作迁移分)>=5.5，
+    # 或有明确 transfer_proof + must_include_evidence 的动作可迁移卡：已选<3段时 action>=6，否则 action>=7）；
+    # 严守红线：0 需求命中且无明确 transfer_proof 的低分卡片绝不硬凑！
     if len(picked_ids) < 4:
         evidence_backed_pool = sorted(
             [
@@ -361,7 +374,7 @@ def score_and_tier_experiences(
                 and (
                     (bool(it.get("matched_requirements")) and max(it.get("relevance_score", 0), it.get("action_match_score", 0)) >= 5.5)
                     or (
-                        it.get("action_match_score", 0) >= 7
+                        it.get("action_match_score", 0) >= (6 if len(picked_ids) < 3 else 7)
                         and bool(it.get("transfer_proof"))
                         and bool(it.get("must_include_evidence"))
                     )

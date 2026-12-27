@@ -1526,6 +1526,92 @@ def test_v31_ungrounded_effects_and_jd_mirroring_blocked_while_real_qualitative_
     print("PASS: V3.1 #2 ungrounded qualitative effects & JD duty mirroring blocked while real deliverables/feedback/org|title/classmates pass")
 
 
+def test_v311_transferable_internship_protected_against_cross_industry_skip():
+    # V3.1.1 测试 1：H12_SYN_B 复现——候选人仅有 1 段文创空间实习（含现场问答与后台数据记录），
+    # 即使 LLM 保守判为 skip 且给分 3–4，只要未命中 not_for 且具可迁移职场动作，绝不可误删整段实习！
+    # 同时，真正 0 迁移价值的低分实习（tier=skip, rel=1, act=1）与命中 not_for 的实习依然严格跳过！
+    cards = [
+        {"file_path": "i_b.md", "body": "协助两次活动现场签到与问答；通过账号后台记录播放评论和关注数。", "meta": {"id": "exp_03_b_int", "title": "社区文创咖啡馆内容助理", "category": "internship", "org": "文创空间乙", "role": "助理", "is_core": False, "not_for": [], "verified_skills": ["Photoshop"], "verified_metrics": ["84名关注者"]}},
+        {"file_path": "p_b.md", "body": "Figma原型6名同学试用", "meta": {"id": "exp_05_b_proj", "title": "展览导览交互原型", "category": "project", "org": "高校乙", "role": "成员", "is_core": False, "not_for": [], "verified_skills": ["Figma"], "verified_metrics": ["6名"]}},
+        {"file_path": "c_b.md", "body": "3次开放日收集反馈转达馆员", "meta": {"id": "exp_06_b_camp", "title": "文化馆开放日志愿", "category": "campus", "org": "文化馆", "role": "志愿者", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": ["3次"]}},
+    ]
+    evals = [
+        {"id": "exp_03_b_int", "tier": "skip", "relevance_score": 2, "action_match_score": 4, "matched_requirements": [], "transfer_proof": "现场问答与后台数据记录可迁移至一线支持", "must_include_evidence": "两次活动现场问答与后台记录", "must_include_anchors": [], "suggested_order_reason": "跨行业实习"},
+        {"id": "exp_05_b_proj", "tier": "strong", "relevance_score": 7, "action_match_score": 8, "matched_requirements": ["用户问题定位"], "transfer_proof": "试用观察定位文案问题", "must_include_evidence": "6名同学试用", "must_include_anchors": ["6名"], "suggested_order_reason": "核心项目"},
+        {"id": "exp_06_b_camp", "tier": "strong", "relevance_score": 7, "action_match_score": 7, "matched_requirements": ["异常反馈传递"], "transfer_proof": "收集访客反馈转达馆员", "must_include_evidence": "3次开放日", "must_include_anchors": ["3次"], "suggested_order_reason": "现场反馈"},
+    ]
+    mock_obj = json.dumps({"jd_core_requirements": ["用户问题定位", "异常反馈传递"], "evaluations": evals}, ensure_ascii=False)
+    with patch("src.selector.call_llm", return_value={"text": mock_obj, "model": "mock", "cost_usd": 0.0, "fallback_used": False}):
+        out, _ = selector.score_and_tier_experiences(cards, "售后异常协助实习生", provider="gemini-lite")
+    sel_ids = {c["id"] for c in out["candidates"] if c["selected"]}
+    assert "exp_03_b_int" in sel_ids, f"Transferable workplace internship must NOT be silently dropped! Got {sel_ids}"
+    assert len(sel_ids) == 3
+    print("PASS: V3.1.1 #1 transferable workplace internship protected from cross-industry skip")
+
+
+def test_v311_semantic_fact_grounding_triggers_repair_and_clears_fabricated_deliverables():
+    # V3.1.1 测试 2：验证逐句语义事实核验捕获正则无法穷举的「虚构观察记录表/问题清单」与「排查→解决」偷换，
+    # 自动触发返修并合并入 guardrail["semantic_violations"]，修完后归 0 通过；同时验证 EN 跨卡标题不误报！
+    card_proto = {
+        "meta": {"id": "exp_05_b", "title": "校园展览导览交互原型", "category": "project", "verified_skills": ["Figma"], "verified_metrics": ["6名"]},
+        "body": "- 用Figma制作导览原型，组织6名同学试用，4/6无需提示完成任务，修订入口按钮文案。",
+    }
+    bad_v1 = (
+        "## 个人简介\n\n数字媒体本科生，具备交互原型测试经验。\n\n"
+        "## 项目与实践经历\n\n"
+        "**校园展览导览交互原型** [溯源: exp_05_b]\n\n"
+        "- 用 Figma 搭建原型并设计观察记录表，组织 6 名同学试用，完成文案修订并留存问题清单。"
+    )
+    fixed_v1 = (
+        "## 个人简介\n\n数字媒体本科生，具备交互原型测试经验。\n\n"
+        "## 项目与实践经历\n\n"
+        "**校园展览导览交互原型** [溯源: exp_05_b]\n\n"
+        "- 用 Figma 搭建导览原型并组织 6 名同学试用，4/6 无需提示完成任务，据此修订入口按钮文案。"
+    )
+    sem_fail_json = json.dumps({
+        "violations": [
+            {"claim": "设计观察记录表", "issue_type": "fabricated_deliverable", "reason": "原卡未提及观察记录表", "fix": "删除观察记录表"},
+            {"claim": "留存问题清单", "issue_type": "fabricated_deliverable", "reason": "原卡未提及问题清单", "fix": "删除问题清单"},
+        ]
+    }, ensure_ascii=False)
+    sem_ok_json = '{"violations": []}'
+
+    seq = [
+        {"text": bad_v1, "prompt_tokens": 100, "completion_tokens": 80, "total_tokens": 180, "latency_sec": 1.0, "cost_usd": 0.0005, "provider": "deepseek", "model": "deepseek-chat"},
+        {"text": sem_fail_json, "prompt_tokens": 90, "completion_tokens": 40, "total_tokens": 130, "latency_sec": 0.8, "cost_usd": 0.0001, "provider": "gemini-lite", "model": "gemini-2.5-flash-lite"},
+        {"text": fixed_v1, "prompt_tokens": 110, "completion_tokens": 80, "total_tokens": 190, "latency_sec": 1.0, "cost_usd": 0.0005, "provider": "deepseek", "model": "deepseek-chat"},
+        {"text": sem_ok_json, "prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100, "latency_sec": 0.6, "cost_usd": 0.0001, "provider": "gemini-lite", "model": "gemini-2.5-flash-lite"},
+    ]
+    with patch("src.tailor.call_llm", side_effect=seq):
+        res = tailor.tailor_resume_md(
+            selected_cards=[card_proto],
+            education_cards=[],
+            jd_text="售后异常协助实习生",
+            language="ZH",
+            provider="deepseek",
+            enable_semantic_audit=True,
+        )
+    assert res["repair_rounds"] == 1, res
+    assert res["anti_hallucination_audit"]["integrity_pass"] is True, res["anti_hallucination_audit"]
+    assert "观察记录表" not in res["resume_body_md"] and "问题清单" not in res["resume_body_md"]
+    assert res["stats"]["total_tokens"] == 600
+
+    # 验证 EN 跨卡标题不串区误报（exp_05_a 明确 "没有满意度调查"，exp_06_a 正是 "Bus Stop Service Satisfaction Survey"）
+    c_comm = {"meta": {"id": "exp_05_a", "title": "社区食品领取活动支持", "category": "campus", "verified_skills": [], "verified_metrics": ["86条"]}, "body": "- 核对86条登记；未策划活动、没有满意度调查。"}
+    c_bus = {"meta": {"id": "exp_06_a", "title": "公交站服务满意度调查", "category": "project", "verified_skills": [], "verified_metrics": ["52份"]}, "body": "- 开展公交站服务满意度调查，清洗52份有效问卷。"}
+    en_no_tag = (
+        "## Profile\n\nUndergraduate experienced in community registration support and survey analysis.\n\n"
+        "## Projects & Practice\n\n"
+        "**Simulated University A｜Bus Stop Service Satisfaction Survey**\n\n"
+        "- Cleaned 52 valid questionnaires and categorized 3 complaint themes.\n\n"
+        "**Simulated Community Center｜Volunteer Data Support**\n\n"
+        "- Verified 86 registration entries across 2 events."
+    )
+    aud_en = tailor.verify_anti_hallucination(en_no_tag, [c_comm, c_bus], language="EN")
+    assert aud_en["zero_hallucination_pass"] is True, f"EN other-card positive title must NOT false-trigger local negative boundary: {aud_en}"
+    print("PASS: V3.1.1 #2 semantic fact verifier catches fabricated deliverables & triggers clean auto-repair + EN cross-card title false positive fixed")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -1580,4 +1666,6 @@ if __name__ == "__main__":
     test_v301_selector_parenthetical_req_norm_and_evidence_backed_3rd_card()
     test_v31_action_transferability_retains_cross_industry_proof_without_keyword_padding()
     test_v31_ungrounded_effects_and_jd_mirroring_blocked_while_real_qualitative_outcomes_allowed()
-    print("\nALL 53 V3.1 REGRESSION TESTS PASSED!")
+    test_v311_transferable_internship_protected_against_cross_industry_skip()
+    test_v311_semantic_fact_grounding_triggers_repair_and_clears_fabricated_deliverables()
+    print("\nALL 55 V3.1.1 REGRESSION TESTS PASSED!")

@@ -46,6 +46,7 @@ from src.tailor import (
     tailor_resume_md,
     verify_anti_hallucination,
     verify_resume_integrity,
+    verify_semantic_fact_grounding,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -2234,7 +2235,32 @@ if st.session_state["view_mode"] == "agent":
                     language=lang,
                     jd_text=st.session_state.get("jd_text", ""),
                 )
-                _export_locked = not _live_audit["integrity_pass"]
+                # V3.1.1 逐句语义事实复核（支持手动一键复检，并把未清零的语义越界并入导出门锁）
+                _sem_cache_key = f"sem_audit_{st.session_state['job_id']}"
+                if st.button("🔍 逐句语义事实复核（查交付物虚构与动词偷换）", width="stretch", key="btn_sem_audit_node05"):
+                    with st.spinner("正在执行跨模型逐句语义事实核验..."):
+                        _sv, _ = verify_semantic_fact_grounding(
+                            st.session_state["edited_resume_md"],
+                            _live_source_cards,
+                            jd_text=st.session_state.get("jd_text", ""),
+                            language=lang,
+                            provider="gemini-lite",
+                        )
+                        st.session_state[_sem_cache_key] = {
+                            "text_hash": hash(st.session_state["edited_resume_md"]),
+                            "violations": _sv,
+                        }
+                _sem_entry = st.session_state.get(_sem_cache_key) or {}
+                _live_sem_viols = (
+                    _sem_entry.get("violations") or []
+                    if _sem_entry.get("text_hash") == hash(st.session_state["edited_resume_md"])
+                    else (
+                        (st.session_state.get("tailor_result") or {}).get("anti_hallucination_audit", {}).get("semantic_violations") or []
+                        if st.session_state["edited_resume_md"].strip() == ((st.session_state.get("tailor_result") or {}).get("resume_body_md") or "").strip()
+                        else []
+                    )
+                )
+                _export_locked = (not _live_audit["integrity_pass"]) or bool(_live_sem_viols)
                 _override_export = False
                 if _export_locked:
                     _flagged_parts = []
@@ -2244,6 +2270,9 @@ if st.session_state["view_mode"] == "agent":
                         _flagged_parts.append(f"未入库/已否定硬技能：`{', '.join(_live_audit['hallucinated_skills'])}`")
                     if _live_audit.get("hallucinated_claims"):
                         _flagged_parts.append(f"越界声明/中英混杂：`{', '.join(_live_audit['hallucinated_claims'])}`")
+                    if _live_sem_viols:
+                        _sem_txt = "；".join(f"「{v['claim']}」({v['reason']})" for v in _live_sem_viols)
+                        _flagged_parts.append(f"逐句语义事实越界：`{_sem_txt}`")
                     if _live_audit.get("missing_selected_card_titles"):
                         _flagged_parts.append(f"漏写已选经历：`{', '.join(_live_audit['missing_selected_card_titles'])}`")
                     if _live_audit.get("missing_key_evidence"):

@@ -8,6 +8,7 @@ AI PM 核心设计：
    自动拦截 AI 擅自脑补的「数字/百分比」和「未出现过的硬技术栈」，守死零吹牛红线！
 """
 
+import json
 import re
 from src.eligibility import SKILL_ONTOLOGY, _NEG_CLAUSE_RE, _term_in_text, build_candidate_facts
 from src.llm_client import call_llm
@@ -684,10 +685,27 @@ def verify_anti_hallucination(
                     (_term_in_text(fp, clean_ln_low) if re.fullmatch(r"[a-z0-9 /\-]+", fp) else (fp in clean_ln_low))
                     for fp in nb["forbidden_phrases"]
                 )
-                if hit_phrase and not _LINE_NEGATION_GUARD_RE.search(clean_ln):
-                    msg = f"违背卡片否定边界([{nb['card_id']}] 原卡明确无「{nb['label']}」: {nb['quote']})"
-                    if msg not in hallucinated_claims:
-                        hallucinated_claims.append(msg)
+                if not hit_phrase or _LINE_NEGATION_GUARD_RE.search(clean_ln):
+                    continue
+                # V3.1.1 精准防串区：当当前行未绑定卡片 ID（如纯英文翻译条目无溯源标签）且另一张入选卡片正面包含该短语（如 exp_06_a 标题就是 "满意度调查"），
+                # 绝不把 exp_05_a 的局部否定边界错扣到 exp_06_a 头上！
+                if (not valid_cids) and (nb not in global_neg_boundaries):
+                    other_pos_hit = False
+                    for oc_id, oc_txt in card_corpus_map.items():
+                        if oc_id == nb["card_id"]:
+                            continue
+                        oc_pos = _strip_negated_clauses(oc_txt).lower()
+                        if any(
+                            (_term_in_text(fp, oc_pos) if re.fullmatch(r"[a-z0-9 /\-]+", fp) else (fp in oc_pos))
+                            for fp in nb["forbidden_phrases"]
+                        ):
+                            other_pos_hit = True
+                            break
+                    if other_pos_hit:
+                        continue
+                msg = f"违背卡片否定边界([{nb['card_id']}] 原卡明确无「{nb['label']}」: {nb['quote']})"
+                if msg not in hallucinated_claims:
+                    hallucinated_claims.append(msg)
 
             # (e) V3.1 无依据定性效果断言拦截（允许真实定性交付物/反馈/用途，仅拦截原卡无依据的效果/收益尾巴！）
             for eff_pat, _kind in UNGROUNDED_EFFECT_PATTERNS:
@@ -1203,6 +1221,133 @@ def verify_resume_integrity(
     return audit
 
 
+def verify_semantic_fact_grounding(
+    resume_body: str,
+    source_cards: list[dict],
+    jd_text: str = "",
+    language: str = "ZH",
+    provider: str = "gemini-lite",
+) -> tuple[list[dict], dict]:
+    """
+    V3.1.1 逐句语义事实核验（跨厂商轻量模型，解决正则无法穷举的语义偷换与虚构交付物）：
+      - 拦截：1) 无中生有的交付物/表格/清单（如原卡未提的「观察记录表」「问题清单」）；
+              2) 动作/角色/归因偷换（「排查/协助/转达→解决/推动落地」「参与→主导」「同期观察→归因增长」）；
+              3) 无依据定性效果断言及反抄/改写 JD 未做职责（如把 JD「注明调查局限」改写进无此事的原卡）；
+              4) 违背卡片明确否定边界。
+      - 放行：合理同义概括、中英准确翻译、以及原卡确实记载的真实定性交付物/反馈/用途。
+    """
+    clean_body = re.sub(r"\[溯源:[^\]]+\]", "", resume_body or "").strip()
+    if len(clean_body) < 80:
+        return [], {}
+    truth_ledger = _format_cards_as_truth_ledger(source_cards)
+    prompt = f"""你是 MicaCV 逐句语义事实核验器（Claim-to-Fact Auditor）。请逐句核对下方【待核验简历正文】中的每条陈述（包括个人简介和每条经历 Bullet），严格对照【唯一事实库（Truth Ledger）】，找出所有**在原卡找不到事实依据的语义越界**。
+
+【只拦截以下 4 类明确的事实越界（硬红线）】
+1. `fabricated_deliverable`（虚构交付物/文档/表格）：简历写出了原卡完全没有记载的文档、表格、清单或产物（例如原卡只写“组织6名同学试用并修订入口按钮文案”，简历却编造“设计**观察记录表**”“留存**问题清单**”；原卡未提“数据字典/SOP手册”却写入）。
+2. `verb_or_role_escalation`（动作/角色/因果偷换）：
+   - 把“协助排查/查找问题/转达反馈”偷换升级为“独立解决故障/推动整改落地/优化完成”；
+   - 把“参与/协助/在指导下完成/小组分工”偷换为“主导/独立负责/全权运营”；
+   - 把“同期观察/记录数据”（如同期增加84名关注者）偷换为“带动增长/提升转化/归因于本人”。
+3. `ungrounded_effect_or_jd_mirror`（无依据效果断言或反抄/改写 JD 职责）：
+   - 原卡未证实的效果/收益尾巴（如“减少重复答疑”“提升团队效率”“供后续课程直接取用”“剔除无效问卷”）；
+   - 把【目标岗位 JD】独有但原卡从未做过的职责动作（即使换了同义词，如 JD 写“注明调查局限”，简历写成“说明样本量与调查范围的局限”）嫁接到过往经历中。
+4. `negative_boundary_violation`（违背卡片明确否定边界）：与原卡 `[⚠️ 明确否定边界]` 冲突的声称。
+
+【严禁误报以下合法写法（必须放行！）】
+- 合理同义改写、精炼概括与准确中英翻译（例如中文“核对商品编号、交易日期与退货字段”译成英文或概括为“核对关键交易字段”）；
+- 原卡确实记载的**真实定性交付物**（如“1页中文设备使用说明”）、**已记录反馈**（如“老师认可计算口径清晰”“收集访客‘标签字小’反馈并转达馆员”）与**明确用途**（如“主管据此复核报表”）；
+- 仅写自己实际做过的动作与客观范围（不因缺少数字就报错）。
+
+请只输出合法 JSON（无明确越界时输出 `{{"violations": []}}`，严禁吹毛求疵）：
+{{
+  "violations": [
+    {{
+      "claim": "简历中越界的具体短语或半句原文",
+      "issue_type": "fabricated_deliverable | verb_or_role_escalation | ungrounded_effect_or_jd_mirror | negative_boundary_violation",
+      "reason": "1句话指出原卡究竟写了什么、为何越界",
+      "fix": "1句话给出忠于原卡的保守改法或删除建议"
+    }}
+  ]
+}}
+
+【目标岗位 JD（仅用于识别是否把 JD 独有动作反抄进过往经历，绝不可当作事实依据！）】
+{jd_text[:1500]}
+
+【唯一事实库（Truth Ledger — 唯一允许的事实依据）】
+{truth_ledger}
+
+【待核验简历正文】
+{clean_body}
+"""
+    try:
+        res = call_llm(
+            prompt=prompt,
+            system_prompt="你是严谨克制的简历语义事实核验器：只拦截确凿的无依据交付物、动词角色偷换、无依据效果断言与反抄JD动作，绝不误报合理概括与真实定性产出，只输出合法 JSON。",
+            provider=provider,
+            temperature=0.0,
+        )
+    except Exception:
+        return [], {}
+    stats = {k: v for k, v in res.items() if k != "text"}
+    raw = str(res.get("text", "")).strip()
+    m = re.search(r"\{.*\}", raw, re.S)
+    if not m:
+        return [], stats
+    try:
+        parsed = json.loads(m.group())
+    except Exception:
+        return [], stats
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("violations"), list):
+        return [], stats
+    cleaned_viols: list[dict] = []
+    valid_types = {
+        "fabricated_deliverable",
+        "verb_or_role_escalation",
+        "ungrounded_effect_or_jd_mirror",
+        "negative_boundary_violation",
+    }
+    for v in parsed["violations"][:8]:
+        if not isinstance(v, dict):
+            continue
+        claim = str(v.get("claim", "")).strip()
+        reason = str(v.get("reason", "")).strip()
+        itype = str(v.get("issue_type", "verb_or_role_escalation")).strip()
+        if itype not in valid_types:
+            itype = "verb_or_role_escalation"
+        if claim and reason:
+            cleaned_viols.append({
+                "claim": claim,
+                "issue_type": itype,
+                "reason": reason,
+                "fix": str(v.get("fix", "")).strip(),
+            })
+    return cleaned_viols, stats
+
+
+def _merge_semantic_violations_into_guardrail(guardrail: dict, sem_viols: list[dict]) -> dict:
+    """将逐句语义事实核验结果并入统一完整性审计对象，驱动自动返修与导出门锁。"""
+    merged = dict(guardrail)
+    merged["semantic_violations"] = list(sem_viols)
+    if not sem_viols:
+        return merged
+    claims = list(merged.get("hallucinated_claims") or [])
+    for v in sem_viols:
+        fix_part = f"；建议：{v['fix']}" if v.get("fix") else ""
+        msg = f"语义核验[{v['issue_type']}]「{v['claim']}」({v['reason']}{fix_part})"
+        if msg not in claims:
+            claims.append(msg)
+    merged["hallucinated_claims"] = claims
+    total_v = len(merged.get("hallucinated_numbers") or []) + len(merged.get("hallucinated_skills") or []) + len(claims)
+    merged["hallucination_count"] = total_v
+    merged["zero_hallucination_pass"] = total_v == 0
+    merged["integrity_pass"] = bool(
+        merged["zero_hallucination_pass"]
+        and not merged.get("missing_selected_cards")
+        and not merged.get("missing_key_evidence")
+    )
+    return merged
+
+
 def _auto_repair_hard_hallucinations(
     resume_body: str,
     guardrail: dict,
@@ -1214,6 +1359,8 @@ def _auto_repair_hard_hallucinations(
     required_selected_cards: list[dict] | None = None,
     evidence_matrix: list[dict] | None = None,
     jd_text: str = "",
+    enable_semantic_audit: bool = False,
+    semantic_provider: str = "gemini-lite",
 ) -> tuple[str, dict, list[dict]]:
     """
     硬幻觉 + 入选经历漏写 + JD 锁定关键证据缺失 自动回炉自愈闭环（Auto-Repair Loop）：
@@ -1291,6 +1438,26 @@ def _auto_repair_hard_hallucinations(
         )
         cand_missing = _find_missing_selected_cards(cand_body, req_cards) if req_cards else []
         cand_missing_ev = _find_missing_key_evidence(cand_body, evidence_matrix, source_cards)
+        cand_guard = dict(cand_guard)
+        cand_guard["missing_selected_cards"] = [c["meta"].get("id", "") for c in cand_missing]
+        cand_guard["missing_selected_card_titles"] = [c["meta"].get("title", c["meta"].get("id", "")) for c in cand_missing]
+        cand_guard["missing_key_evidence"] = cand_missing_ev
+        cand_guard["integrity_pass"] = bool(
+            cand_guard["zero_hallucination_pass"] and not cand_missing and not cand_missing_ev
+        )
+        if enable_semantic_audit and not cand_guard.get("empty_or_truncated"):
+            sem_v, sem_st = verify_semantic_fact_grounding(
+                cand_body,
+                source_cards,
+                jd_text=jd_text,
+                language=language,
+                provider=semantic_provider,
+            )
+            if sem_st:
+                sem_st = dict(sem_st)
+                sem_st["_kind"] = "semantic_audit"
+                repair_stats.append(sem_st)
+            cand_guard = _merge_semantic_violations_into_guardrail(cand_guard, sem_v)
         cur_score = cur_guard["hallucination_count"] * 10 + len(cur_missing) * 5 + len(cur_missing_ev) * 2
         cand_score = cand_guard["hallucination_count"] * 10 + len(cand_missing) * 5 + len(cand_missing_ev) * 2
         if not cand_guard.get("empty_or_truncated") and cand_score <= cur_score:
@@ -1372,6 +1539,7 @@ def tailor_resume_md(
     jd_core_requirements: list[str] | None = None,
     evidence_matrix: list[dict] | None = None,
     include_exemplars: bool = False,
+    enable_semantic_audit: bool = True,
 ) -> dict:
     """
     执行 Step 4：基于双轴标杆范式 + 团队情报 + 唯一事实库，生成 Markdown 定制简历与顾问批注，
@@ -1445,7 +1613,7 @@ def tailor_resume_md(
      - **保高价值结果与业务说服力铁律（宁可少砍高价值细节，也绝不为求短而“失血”）**：为了控制在 1 页纸或缩短句长时，**只删过程铺垫与冗余虚词，绝对不能砍掉最具业务/决策价值的核心结果与本岗锁定事实锚点**（例如总覆盖人数、总成交额、核心盲区数量或基线降幅）；核心 `deep` 经历须把“痛点 → 具体做法 → 业务价值/可验证产出”写扎实，不要过度缩成干瘪的一句话；
      - **严守职责、模拟、因果、否定边界、定性结果与 JD 动作边界（V3.1 铁律）**：
        - **允许并鼓励写真实的定性交付物、已记录反馈与明确用途**：当某张卡片缺少量化数字时，可以并且应该写清楚原卡记载的**真实交付物**（如“整理 1 页中文设备使用说明”）、**真实反馈**（如“老师认可计算口径清晰”“收集访客‘标签字小’反馈并转达馆员”）与**真实用途**（如“主管据此复核报表”）；
-       - **严禁编造原卡没有的定性效果尾巴或反抄 JD 职责动作**：绝不允许在原卡未证实的情况下擅自补写“减少重复答疑 / 提升团队效率 / 供后续课程直接取用 / 剔除无效问卷”等效果断言，也绝不允许把 JD 独有职责动作（如 JD 写了“注明调查局限”而原卡从未提及）嫁接到过往经历中！
+       - **严禁编造原卡没有的交付物、定性效果尾巴或动词升级偷换**：绝不允许编造原卡没有的表格/清单/文档（如“观察记录表”“问题清单”）；绝不允许将“排查/协助/转达”偷换为“解决/推动落地”，将“同期观察数据”偷换为“本人带动增长”；绝不允许在原卡未证实的情况下擅自补写“减少重复答疑 / 提升团队效率 / 供后续课程直接取用 / 剔除无效问卷”等效果断言，也绝不允许把 JD 独有职责动作（如 JD 写了“注明调查局限”而原卡从未提及，哪怕换词改写）嫁接到过往经历中！
        - 严格遵守事实库中所有标有 `[⚠️ 明确否定边界]` 的声明（例如卡片写明“没有英文教程”“未直接向供应商沟通”“非随机对照/不能声称A/B实验”“未做流程文档交付”时，**绝对不可反向扩写或捏造该交付物**！同时**无需**在简历正文里浪费篇幅反复写“未负责供应商沟通 / 未做第二轮测试”等防御性自贬尾巴，客观陈述真实完成的工作即可）；
        - 原库写“参与/协助/在他人带领下”时绝不可写成“独立运营/全权负责/independently operated”；小组合作项目须写明个人分工（如“负责建模与验证”）；原库写“模拟/测算覆盖”时绝不可写成“实际覆盖/已覆盖”；**严禁混淆不同分析阶段的方法与结论（如原库用随机森林预测租金负担、另用 15 分钟步行圈与 Greedy MCLP 识别社区服务缺口，绝不可写成“用随机森林识别服务缺口”）**；**严禁把 JD 里候选人原库从未实际做过的方法论黑话（如“漏斗拆解”“A/B实验体系”）生搬硬套进个人简介或正文**；量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
    - 当前求职类型为 **{"实习生岗位（侧重快速上手、执行靠谱度、实操作品与可迁移潜力）" if job_type == "intern" else "正式全职岗位（侧重业务闭环、量化产出与独立负责深度）"}**。
@@ -1510,6 +1678,18 @@ def tailor_resume_md(
         language=language,
         jd_text=jd_text,
     )
+    extra_stats: list[dict] = []
+    if enable_semantic_audit and not guardrail.get("empty_or_truncated"):
+        sem_v, sem_st = verify_semantic_fact_grounding(
+            body_md,
+            all_source_cards,
+            jd_text=jd_text,
+            language=language,
+            provider="gemini-lite",
+        )
+        if sem_st:
+            extra_stats.append(sem_st)
+        guardrail = _merge_semantic_violations_into_guardrail(guardrail, sem_v)
     repair_stats: list[dict] = []
     if not guardrail["integrity_pass"]:
         body_md, guardrail, repair_stats = _auto_repair_hard_hallucinations(
@@ -1523,9 +1703,14 @@ def tailor_resume_md(
             required_selected_cards=selected_cards,
             evidence_matrix=evidence_matrix,
             jd_text=jd_text,
+            enable_semantic_audit=enable_semantic_audit,
+            semantic_provider="gemini-lite",
         )
     full_md = f"{body_md.strip()}\n\n{notes_md}".strip() if notes_md else body_md.strip()
-    stats = _merge_llm_stats(stats, repair_stats)
+    stats = _merge_llm_stats(stats, extra_stats + repair_stats)
+    # repair_rounds 仅统计真实触发的修复轮次，不含审计调用
+    actual_repair_rounds = sum(1 for s in repair_stats if s.get("_kind") != "semantic_audit")
+    stats["repair_rounds"] = actual_repair_rounds
 
     return {
         "language": language.upper(),
@@ -1535,7 +1720,7 @@ def tailor_resume_md(
         "resume_body_md": body_md,
         "advisor_notes_md": notes_md,
         "anti_hallucination_audit": guardrail,
-        "repair_rounds": len(repair_stats),
+        "repair_rounds": stats["repair_rounds"],
         "stats": stats,
     }
 
@@ -1550,6 +1735,7 @@ def refine_resume_with_critique(
     all_vault_cards: list[dict] | None = None,
     evidence_matrix: list[dict] | None = None,
     selected_cards: list[dict] | None = None,
+    enable_semantic_audit: bool = True,
 ) -> dict:
     """
     有界 1 轮精修（Bounded Self-Refinement, max_rounds=1）：
@@ -1624,6 +1810,18 @@ def refine_resume_with_critique(
         language=language,
         jd_text=jd_text,
     )
+    extra_stats: list[dict] = []
+    if enable_semantic_audit and not guardrail.get("empty_or_truncated"):
+        sem_v, sem_st = verify_semantic_fact_grounding(
+            refined_body,
+            source_cards,
+            jd_text=jd_text,
+            language=language,
+            provider="gemini-lite",
+        )
+        if sem_st:
+            extra_stats.append(sem_st)
+        guardrail = _merge_semantic_violations_into_guardrail(guardrail, sem_v)
     repair_stats: list[dict] = []
     if not guardrail["integrity_pass"]:
         refined_body, guardrail, repair_stats = _auto_repair_hard_hallucinations(
@@ -1637,11 +1835,15 @@ def refine_resume_with_critique(
             required_selected_cards=req_exp_cards,
             evidence_matrix=evidence_matrix,
             jd_text=jd_text,
+            enable_semantic_audit=enable_semantic_audit,
+            semantic_provider="gemini-lite",
         )
-    stats = _merge_llm_stats({k: v for k, v in res.items() if k != "text"}, repair_stats)
+    stats = _merge_llm_stats({k: v for k, v in res.items() if k != "text"}, extra_stats + repair_stats)
+    actual_repair_rounds = sum(1 for s in repair_stats if s.get("_kind") != "semantic_audit")
+    stats["repair_rounds"] = actual_repair_rounds
     return {
         "refined_body_md": refined_body,
         "anti_hallucination_audit": guardrail,
-        "repair_rounds": len(repair_stats),
+        "repair_rounds": stats["repair_rounds"],
         "stats": stats,
     }
