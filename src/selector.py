@@ -114,7 +114,7 @@ def score_and_tier_experiences(
 3. **正式实习单独看重职场迁移能力**：对于 `category == "internship"` 的正式实习经历，即使行业不完全垂直，也应客观评估其可迁移能力（如执行靠谱度、跨团队沟通、活动落地、结构化数据/文档整理），并在 `suggested_order_reason` 中点明可向目标岗迁移的能力点。
 4. **商业/管培/运营/市场/产品岗优先「真实业务与市场闭环」**：若目标 JD 属于管培生、商业分析、运营、市场或产品方向，当候选人同时拥有「具备真实成交/用户增长/独立交付的产品或商业实践（如跨境电商店铺、自媒体账号增长、开源产品）」与「纯学术/纯科研课程实验」时，应优先把具备真实市场与用户反馈闭环的实践排在纯科研课程实验之前！
 5. **尊重 `is_core: true` 标记**：用户标为 `is_core: true` 的核心经历，在相关性合理的前提下应优先给高权重并解释如何排在前面。
-6. **每条经历给出「必写核心证据」与「1–2 个必保事实锚点」**：从该卡片真实事实中提炼 1 句最能回答“为什么招你做本岗”的硬核证据（`must_include_evidence`），再从中抽出 1–2 个卡片原文中真实存在的具体锚点词/数字（`must_include_anchors`，如 `["25.1 万", "579"]`、`["6 个佛龛"]`、`["58 单", "2,100"]`；**仅锁定对本 JD 真正关键的证据，不相关数字不锁，skip 或低相关卡留空 `[]`**）。
+6. **每条命中需求的经历必须锁定「必写核心证据」与「1–2 个必保事实锚点」**：凡是 `matched_requirements` 非空的经历（无论 `strong` 还是提供唯一/可迁移证据的 `borderline`、`campus`），都必须从该卡片真实事实中提炼 1 句最能回答“为什么招你做本岗”的硬核证据（`must_include_evidence`），再从中抽出 1–2 个**卡片原文中真实存在**的具体锚点词/数量短语（`must_include_anchors`，最好带单位或核心名词，如 `["25.1万居民", "579个"]`、`["17项自动化检查"]`、`["3次开放日"]`、`["4次基础实验课", "一页中文设备使用说明"]`、`["58单", "2,100美元"]`）；仅 `skip` 或 `matched_requirements` 为空的卡片留空 `[]`。
 
 请只输出合法 JSON 对象（不要输出多余解释）：
 {{
@@ -228,13 +228,13 @@ def score_and_tier_experiences(
     tier_rank = {"strong": 0, "borderline": 1, "skip": 2}
     ranked.sort(key=lambda x: (tier_rank.get(x["tier"], 1), -x["effective_score"]))
 
-    # V2.3 跨候选人泛化选材策略（彻底移除对 campus 标签的一刀切歧视，引入「JD 核心能力覆盖缺口补齐」）：
-    # 1) 剔除 skip / not_for，以及明显无关的极低分校园杂活（campus 且非 strong 且 relevance<5 且 0 命中核心需求）；
-    # 2) 正式实习动态保底至少 1 段（强相关/高分>=6.5 时纳入 2 段）；
-    # 3) 纳入全部 strong 强相关经历（上限 5 段）；
-    # 4) 【新增 Requirement-Coverage Pass】检查尚未被已选经历覆盖的 JD 核心能力要求，
-    #    优先从剩余合规 borderline 卡片（含 campus/志愿/个人实践）中捞回补齐缺口的最高分卡片（上限 5 段）！
-    # 5) 若总数仍不足 4 段，按综合分从剩余合规候选中补足至 4 段即止，绝不硬凑 6 段。
+    # V3.0 需求覆盖优先选材策略（Coverage-First + 满额唯一证据置换 + 彻底取消 4 段硬凑）：
+    # 1) 过滤 skip / not_for 及 0 需求命中的极低分杂活；
+    # 2) Pass 1：保底至多 1 段有基本迁移力的正式实习（relevance >= 4.0 或命中需求或 strong）；
+    # 3) Pass 2：【最高优先级】按 jd_core_requirements 逐项锁定最高分覆盖卡片（先于同质 strong 卡占满名额；
+    #    若已达 5 张上限但仍有未覆盖核心要求，自动用唯一证据卡置换已选卡中需求已被重复覆盖的最低分冗余卡）；
+    # 4) Pass 3：在 5 张上限内补充其余 strong 强相关卡片；
+    # 5) Pass 4：彻底取消 min_target_cards=4 硬凑！有 2–3 段有效证据就诚实写 2–3 段；仅当已选 <2 段且存在高迁移分 (>=5.5) 卡时至多补至 2 段。
     for item in ranked:
         item["selected"] = False
         item["depth_budget"] = "concise"
@@ -243,94 +243,142 @@ def score_and_tier_experiences(
         x for x in ranked
         if x.get("tier") != "skip" and "[命中已记住偏好" not in x["reason"]
     ]
-    small_vault = len(non_skip_all) <= 5
 
-    def _is_eligible_non_intern(x: dict) -> bool:
-        if x["category"] == "internship" or x.get("tier") == "skip" or "[命中已记住偏好" in x["reason"]:
+    def _is_eligible_card(x: dict) -> bool:
+        if x.get("tier") == "skip" or "[命中已记住偏好" in x["reason"]:
             return False
         if x["category"] == "campus" and x.get("tier") != "strong":
-            # 仅拦截真正无关的校园杂活（0 命中 JD 要求且相关性 < 5 且非小库）；有真实 JD 证据的 campus 卡片必须放行！
-            if (not x.get("matched_requirements")) and x.get("relevance_score", 0) < 5 and not small_vault:
+            if (not x.get("matched_requirements")) and x.get("relevance_score", 0) < 5:
                 return False
         return True
 
-    eligible_interns = [x for x in non_skip_all if x["category"] == "internship"]
-    eligible_non_interns = [x for x in ranked if _is_eligible_non_intern(x)]
+    eligible_pool = [x for x in ranked if _is_eligible_card(x)]
+    eligible_interns = [x for x in eligible_pool if x["category"] == "internship"]
+    by_id_map = {x["id"]: x for x in ranked}
 
     picked_ids: set[str] = set()
     max_auto_cards = 5
-    min_target_cards = 4
 
-    # Step A: 正式实习动态保底 1 段（第 2 段强相关或高分 >= 6.5 时一并纳入）
+    def _select_card(cid: str):
+        by_id_map[cid]["selected"] = True
+        picked_ids.add(cid)
+
+    def _unselect_card(cid: str):
+        by_id_map[cid]["selected"] = False
+        picked_ids.discard(cid)
+
+    # Pass 1: 正式实习保底 1 段（仅当具备基本迁移相关性 relevance>=4 或 strong 或命中 JD 需求）
     if eligible_interns:
-        eligible_interns[0]["selected"] = True
-        picked_ids.add(eligible_interns[0]["id"])
-        if len(eligible_interns) >= 2 and (
-            eligible_interns[1].get("tier") == "strong" or eligible_interns[1].get("effective_score", 0) >= 6.5
+        top_int = eligible_interns[0]
+        if (
+            top_int.get("tier") == "strong"
+            or bool(top_int.get("matched_requirements"))
+            or top_int.get("relevance_score", 0) >= 4
         ):
-            eligible_interns[1]["selected"] = True
-            picked_ids.add(eligible_interns[1]["id"])
+            _select_card(top_int["id"])
 
-    # Step B: 纳入全部 strong 强相关经历（含第 3 段及以上 strong 实习与全部 strong 项目/实践/校园）
+    # Pass 2: JD 核心要求覆盖优先（Uncovered Requirement Coverage + 满额冗余置换）
+    if jd_core_requirements:
+        cand_by_score = sorted(eligible_pool, key=lambda x: -x["effective_score"])
+        for req in jd_core_requirements:
+            covered_now = {
+                r for pid in picked_ids for r in (by_id_map[pid].get("matched_requirements") or [])
+            }
+            if req in covered_now:
+                continue
+            provider_card = next(
+                (it for it in cand_by_score if it["id"] not in picked_ids and req in (it.get("matched_requirements") or [])),
+                None,
+            )
+            if provider_card is None:
+                continue
+            if len(picked_ids) < max_auto_cards:
+                _select_card(provider_card["id"])
+            else:
+                # 已满 5 张：寻找可被安全置换的最低分冗余卡（移除后不丢失任何已覆盖的 JD 核心需求）
+                picked_sorted_asc = sorted((by_id_map[pid] for pid in picked_ids), key=lambda x: x["effective_score"])
+                for victim in picked_sorted_asc:
+                    remaining_reqs = {
+                        r
+                        for pid in picked_ids
+                        if pid != victim["id"]
+                        for r in (by_id_map[pid].get("matched_requirements") or [])
+                    } | set(provider_card.get("matched_requirements") or [])
+                    victim_reqs = set(victim.get("matched_requirements") or []) & set(jd_core_requirements)
+                    if victim_reqs.issubset(remaining_reqs):
+                        _unselect_card(victim["id"])
+                        _select_card(provider_card["id"])
+                        break
+
+    # Pass 3: 在 5 张上限内纳入剩余 strong 强相关经历（含第 2/3 段 strong 实习与 strong 项目）
     strong_pool = sorted(
-        [it for it in (eligible_interns + eligible_non_interns) if it.get("tier") == "strong" and it["id"] not in picked_ids],
+        [it for it in eligible_pool if it.get("tier") == "strong" and it["id"] not in picked_ids],
         key=lambda x: -x["effective_score"],
     )
     for it in strong_pool:
         if len(picked_ids) >= max_auto_cards:
             break
-        it["selected"] = True
-        picked_ids.add(it["id"])
+        _select_card(it["id"])
 
-    # Step B2 (V2.3): JD 核心能力覆盖缺口补齐——若仍有未覆盖的 JD 核心要求，从剩余合规候选中优先补入能覆盖该缺口的卡片！
-    if jd_core_requirements and len(picked_ids) < max_auto_cards:
-        covered_reqs: set[str] = set()
-        for it in ranked:
-            if it["id"] in picked_ids:
-                covered_reqs.update(it.get("matched_requirements") or [])
-        uncovered = [r for r in jd_core_requirements if r not in covered_reqs]
-        rem_pool = sorted(
-            [it for it in (eligible_non_interns + eligible_interns) if it["id"] not in picked_ids],
+    # 若第 2 段正式实习有效分 >= 7.0 且命中 JD 需求、且尚未满额，允许纳入
+    if len(eligible_interns) >= 2 and len(picked_ids) < max_auto_cards:
+        sec_int = eligible_interns[1]
+        if sec_int["id"] not in picked_ids and sec_int.get("matched_requirements") and sec_int.get("effective_score", 0) >= 6.5:
+            _select_card(sec_int["id"])
+
+    # Pass 4: 绝不硬凑 4 段！仅当跨行导致已选不足 2 段时，才允许补入真正有迁移力 (relevance>=5 且 effective>=5.5) 的卡片至最多 2 段
+    if len(picked_ids) < 2:
+        transfer_pool = sorted(
+            [
+                it for it in eligible_pool
+                if it["id"] not in picked_ids
+                and it.get("relevance_score", 0) >= 5
+                and it.get("effective_score", 0) >= 5.5
+            ],
             key=lambda x: -x["effective_score"],
         )
-        for req in uncovered:
-            if len(picked_ids) >= max_auto_cards:
+        for it in transfer_pool:
+            if len(picked_ids) >= 2:
                 break
-            for it in rem_pool:
-                if it["id"] in picked_ids:
-                    continue
-                if req in (it.get("matched_requirements") or []):
-                    it["selected"] = True
-                    picked_ids.add(it["id"])
-                    covered_reqs.update(it.get("matched_requirements") or [])
-                    break
-
-    # Step C: 若已入选数量仍不足 4 段，从剩余合规候选中按高分补足至 4 段即止
-    for it in eligible_non_interns:
-        if len(picked_ids) >= min_target_cards:
-            break
-        if it["id"] not in picked_ids:
-            it["selected"] = True
-            picked_ids.add(it["id"])
-    for it in eligible_interns:
-        if len(picked_ids) >= min_target_cards:
-            break
-        if it["id"] not in picked_ids:
-            it["selected"] = True
-            picked_ids.add(it["id"])
+            _select_card(it["id"])
 
     # Step D: 动态分配篇幅预算（deep = 重点写透 2–3 条高密度 Bullet；concise = 精炼 1–2 条紧扣迁移能力）
     selected_ranked = [x for x in ranked if x["selected"]]
     deep_cap = 3 if len(selected_ranked) <= 4 else 2
     deep_assigned = 0
     for item in selected_ranked:
-        if item["tier"] == "strong" and deep_assigned < deep_cap:
+        if (item["tier"] == "strong" or item.get("matched_requirements")) and deep_assigned < deep_cap:
             item["depth_budget"] = "deep"
             deep_assigned += 1
-    # 若没有任何 strong（如纯跨行投递），则把排名最靠前的 2 段设为 deep
     if deep_assigned == 0:
         for item in selected_ranked[:2]:
             item["depth_budget"] = "deep"
+
+    # Step E: 计算第二轴「机会匹配度（Opportunity Fit）」——与硬资格解耦，诚实区分垂直匹配 / 可迁移 / 弱匹配跨行
+    req_set = set(jd_core_requirements)
+    covered_reqs_final = sorted({
+        r for item in selected_ranked for r in (item.get("matched_requirements") or []) if r in req_set
+    })
+    uncovered_reqs_final = [r for r in jd_core_requirements if r not in covered_reqs_final]
+    strong_sel_cnt = sum(1 for item in selected_ranked if item.get("tier") == "strong")
+    cov_ratio = (len(covered_reqs_final) / len(jd_core_requirements)) if jd_core_requirements else (1.0 if strong_sel_cnt >= 2 else 0.0)
+
+    if strong_sel_cnt >= 2 and cov_ratio >= 0.6:
+        fit_level, fit_label = "vertical", "垂直匹配"
+    elif covered_reqs_final or strong_sel_cnt >= 1 or any(it.get("effective_score", 0) >= 6.0 for it in selected_ranked):
+        fit_level, fit_label = "transferable", "有可迁移证据"
+    else:
+        fit_level, fit_label = "weak", "匹配较弱（跨行缺口较大）"
+
+    opportunity_fit = {
+        "level": fit_level,
+        "label": fit_label,
+        "strong_selected_count": strong_sel_cnt,
+        "selected_count": len(selected_ranked),
+        "covered_requirements": covered_reqs_final,
+        "uncovered_requirements": uncovered_reqs_final,
+        "coverage_ratio": round(cov_ratio, 2),
+    }
 
     evidence_matrix = [
         {
@@ -353,6 +401,7 @@ def score_and_tier_experiences(
         "candidates": ranked,
         "jd_core_requirements": jd_core_requirements,
         "evidence_matrix": evidence_matrix,
+        "opportunity_fit": opportunity_fit,
     }, stats
 
 

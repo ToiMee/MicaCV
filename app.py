@@ -45,6 +45,7 @@ from src.tailor import (
     refine_resume_with_critique,
     tailor_resume_md,
     verify_anti_hallucination,
+    verify_resume_integrity,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -582,7 +583,7 @@ def _save_vault_profile(
 SESSION_PERSIST_KEYS = [
     "flow_stage", "job_id", "company_name", "source_url", "platform",
     "target_lang", "job_type", "jd_text", "user_focus", "jd_profile", "intel_result", "eligibility_result",
-    "selection_result", "selection_model", "selected_ids", "user_interests", "gap_questions",
+    "selection_result", "selection_model", "selected_ids", "active_evidence_matrix", "user_interests", "gap_questions",
     "gap_answers", "ephemeral_gap_notes", "gap_model", "tailor_result", "edited_resume_md",
     "v1_resume_md", "v2_resume_md", "active_resume_ver", "refine_done",
     "refine_meta", "critique_result", "ab_result", "pdf_result",
@@ -691,12 +692,42 @@ def _worker_stage0(
     source_url: str,
     target_lang: str,
     cards: list,
+    vault_dir: Path,
     out_dir: Path,
     tracker_csv: Path,
     base_snap: dict,
 ) -> dict:
+    # Step 01 (V3.0 入口资格预检)：在联网调研与经历评分前率先完成递归条件树资格核验；解析失败一律显式转 NEEDS_CONFIRMATION，绝不静默回退旧正则 PASS！
+    job["logs"].append("01 · 正在执行入口资格硬门槛核验（三态事实库 + 递归 AND/OR 条件树 + 原文覆盖审计）...")
+    _edu_cards_s0 = [c for c in cards if c["meta"].get("category") == "education"]
+    _vp_s0 = _load_vault_profile(vault_dir)
+    try:
+        elig_res, _, _ = evaluate_jd_eligibility_structured(
+            jd_text=jd_text,
+            education_cards=_edu_cards_s0,
+            user_profile=_vp_s0,
+            all_cards=cards,
+            provider="deepseek",
+        )
+    except Exception as exc:
+        _err_clause = {
+            "type": "entry_eligibility_error",
+            "severity": "medium",
+            "status": "needs_confirmation",
+            "title": "入口资格自动解析异常，需人工核实岗位硬门槛",
+            "detail": f"异常详情：{str(exc)[:160]}",
+        }
+        elig_res = {
+            "verdict": "NEEDS_CONFIRMATION",
+            "failed_clauses": [],
+            "needs_confirmation_clauses": [_err_clause],
+            "passed_clauses": [],
+            "warnings": [_err_clause],
+        }
+    job["logs"].append(f"   ↳ 入口资格结论：`{elig_res.get('verdict', 'NEEDS_CONFIRMATION')}`")
+
     jd_with_company = f"目标公司：{comp_name}\n\n{jd_text.strip()}"
-    job["logs"].append(f"01 · 正在针对「{comp_name}」解析 JD 并联网核验三层公开情报...")
+    job["logs"].append(f"02 · 正在针对「{comp_name}」解析 JD 并联网核验三层公开情报...")
     intel_res = run_company_research(
         jd_text=jd_with_company,
         user_focus=user_focus,
@@ -709,8 +740,8 @@ def _worker_stage0(
     (out_dir / f"{job_id}_intel.md").write_text(intel_res["report_md"], encoding="utf-8")
 
     job["logs"].append(
-        f"02 · 自动定岗完成（`{intel_res['plan'].get('role_key')}` × `{intel_res['plan'].get('domain_focus')}`），"
-        f"正在对 {len(cards)} 张本地卡片做相关性分层评分..."
+        f"03 · 自动定岗完成（`{intel_res['plan'].get('role_key')}` × `{intel_res['plan'].get('domain_focus')}`），"
+        f"正在按需求覆盖优先策略评估 {len(cards)} 张本地卡片..."
     )
     sel_res, sel_stats = score_and_tier_experiences(
         cards=cards,
@@ -722,25 +753,7 @@ def _worker_stage0(
     sel_model = sel_stats["model"] + (" (容灾)" if sel_stats.get("fallback_used") else "")
     selected_ids = [c["id"] for c in sel_res["candidates"] if c["selected"]]
 
-    job["logs"].append("03 · 正在执行结构化资格硬门槛核验（AND/OR + PASS/FAIL/待确认）并生成缺口采访问题...")
-    _edu_cards_s0 = [c for c in cards if c["meta"].get("category") == "education"]
-    _vp_s0 = _load_vault_profile(vault_dir)
-    try:
-        elig_res, _, _ = evaluate_jd_eligibility_structured(
-            jd_text=jd_text,
-            education_cards=_edu_cards_s0,
-            user_profile=_vp_s0,
-            all_cards=cards,
-            provider="deepseek",
-        )
-    except Exception:
-        _fb_warns = check_jd_eligibility(jd_text, _edu_cards_s0, _vp_s0, all_cards=cards)
-        elig_res = {
-            "verdict": "FAIL" if any(w.get("status") != "needs_confirmation" for w in _fb_warns) else ("NEEDS_CONFIRMATION" if _fb_warns else "PASS"),
-            "failed_clauses": [w for w in _fb_warns if w.get("status") != "needs_confirmation"],
-            "needs_confirmation_clauses": [w for w in _fb_warns if w.get("status") == "needs_confirmation"],
-            "warnings": _fb_warns,
-        }
+    job["logs"].append("04 · 正在生成针对性缺口补充问题...")
     cmap = {c["meta"]["id"]: c for c in cards}
     init_cards = [cmap[cid] for cid in selected_ids if cid in cmap]
     if not init_cards:
@@ -900,6 +913,7 @@ def _worker_stage2(
     updates = {
         "flow_stage": 2,
         "selected_ids": selected_ids,
+        "active_evidence_matrix": list(evidence_matrix or []),
         "user_interests": user_interests,
         "gap_answers": gap_answers,
         "ephemeral_gap_notes": ephemeral_notes,
@@ -936,6 +950,7 @@ def _worker_refine(
     out_dir: Path,
     tailor_result: dict,
     base_snap: dict,
+    evidence_matrix: list | None = None,
 ) -> dict:
     auto_gen_p = "deepseek" if lang == "ZH" else "gemini"
     auto_judge_p = "gemini" if auto_gen_p == "deepseek" else "deepseek"
@@ -952,11 +967,12 @@ def _worker_refine(
         else []
     )
     ephemeral_cards = _build_ephemeral_gap_cards(ephemeral_gap_notes)
-    src_cards = edu_cards + [cmap[cid] for cid in selected_ids if cid in cmap] + domain_cards + interest_cards + ephemeral_cards
+    selected_exp_cards = [cmap[cid] for cid in selected_ids if cid in cmap]
+    src_cards = edu_cards + selected_exp_cards + domain_cards + interest_cards + ephemeral_cards
     eff_vault_cards = list(fresh_cards) + interest_cards + ephemeral_cards
 
     v1_body, notes_tail = _split_resume_and_advisor_notes(v1_resume_md)
-    job["logs"].append("01 · 正在按批准的修改建议生成 V2 精修版并执行反幻觉核验...")
+    job["logs"].append("01 · 正在按批准的修改建议生成 V2 精修版并执行统一完整性核验（反幻觉 + 入选卡 + 锁定证据锚点）...")
     ref = refine_resume_with_critique(
         v1_body_md=v1_body,
         approved_fixes=approved,
@@ -965,6 +981,8 @@ def _worker_refine(
         language=lang,
         provider=auto_gen_p,
         all_vault_cards=eff_vault_cards,
+        evidence_matrix=evidence_matrix,
+        selected_cards=selected_exp_cards,
     )
     v2_full = f"{ref['refined_body_md'].strip()}\n\n{notes_tail}" if notes_tail else ref["refined_body_md"].strip()
 
@@ -1000,26 +1018,31 @@ def _worker_refine(
         "is_true_cross_vendor": reg_ab.get("is_true_cross_vendor", True),
         "judge_fallback_used": reg_ab.get("judge_fallback_used", False),
     }
-    v2_hall_ok = ref["anti_hallucination_audit"]["zero_hallucination_pass"]
-    use_v2 = v2_hall_ok and (reg_ab["winner"] != "original")
+    ref_aud = ref["anti_hallucination_audit"]
+    v2_integrity_ok = bool(ref_aud.get("integrity_pass", ref_aud["zero_hallucination_pass"]))
+    use_v2 = v2_integrity_ok and (reg_ab["winner"] != "original")
     new_tailor = dict(tailor_result)
     saved_md_path = base_snap.get("last_saved_md_path", "")
     if use_v2:
         edited_md = v2_full
         active_ver = "V2"
-        new_tailor["anti_hallucination_audit"] = ref["anti_hallucination_audit"]
+        new_tailor["anti_hallucination_audit"] = ref_aud
         refine_meta["auto_rollback_reason"] = ""
         md_path = out_dir / f"{job_id}_resume_{lang.lower()}.md"
         md_path.write_text(v2_full, encoding="utf-8")
         saved_md_path = str(md_path.resolve())
     else:
-        reason = (
-            f"V2 触发确定性反幻觉拦截（数字: {ref['anti_hallucination_audit'].get('hallucinated_numbers', [])} · "
-            f"技能: {ref['anti_hallucination_audit'].get('hallucinated_skills', [])} · "
-            f"未授权承诺: {ref['anti_hallucination_audit'].get('hallucinated_claims', [])}）"
-            if not v2_hall_ok
-            else "跨模型防退化盲测判定 V1 初稿整体优于 V2"
-        )
+        if not v2_integrity_ok:
+            miss_ev_labels = [f"{m['title']}:{m['anchor']}" for m in (ref_aud.get("missing_key_evidence") or [])]
+            reason = (
+                f"V2 触发统一完整性硬门控拦截（数字: {ref_aud.get('hallucinated_numbers', [])} · "
+                f"技能: {ref_aud.get('hallucinated_skills', [])} · "
+                f"越界声明: {ref_aud.get('hallucinated_claims', [])} · "
+                f"漏选经历: {ref_aud.get('missing_selected_cards', [])} · "
+                f"丢失关键证据锚点: {miss_ev_labels}）"
+            )
+        else:
+            reason = "跨模型防退化盲测判定 V1 初稿整体优于 V2"
         edited_md = v1_resume_md
         active_ver = "V1"
         refine_meta["auto_rollback_reason"] = reason
@@ -1194,6 +1217,7 @@ def _init_state():
         "selection_result": None,
         "selection_model": "",
         "selected_ids": [],
+        "active_evidence_matrix": [],
         "user_interests": "",
         "gap_questions": [],
         "gap_answers": {},
@@ -1222,12 +1246,12 @@ def _init_state():
 
 def _reset_agent_flow():
     for k in [
-        "company_name", "source_url", "jd_text", "user_focus", "jd_profile", "intel_result",
-        "selection_result", "selection_model", "selected_ids", "user_interests", "gap_questions", "gap_answers",
+        "company_name", "source_url", "jd_text", "user_focus", "jd_profile", "intel_result", "eligibility_result",
+        "selection_result", "selection_model", "selected_ids", "active_evidence_matrix", "user_interests", "gap_questions", "gap_answers",
         "ephemeral_gap_notes", "gap_model", "tailor_result", "edited_resume_md", "v1_resume_md", "v2_resume_md",
         "refine_meta", "critique_result", "ab_result", "pdf_result", "last_saved_md_path",
     ]:
-        if k in {"selected_ids", "gap_questions", "ephemeral_gap_notes"}:
+        if k in {"selected_ids", "active_evidence_matrix", "gap_questions", "ephemeral_gap_notes"}:
             st.session_state[k] = []
         elif k in {"jd_profile", "gap_answers"}:
             st.session_state[k] = {}
@@ -1522,6 +1546,7 @@ if st.session_state["view_mode"] == "agent":
                         "source_url": st.session_state["source_url"],
                         "target_lang": st.session_state["target_lang"],
                         "cards": cards,
+                        "vault_dir": vault_dir,
                         "out_dir": out_dir,
                         "tracker_csv": active_tracker_csv,
                         "base_snap": base_snap,
@@ -1604,27 +1629,37 @@ if st.session_state["view_mode"] == "agent":
                     f'</div>',
                     unsafe_allow_html=True,
                 )
-                st.caption("已按「1. 正式实习 / 2. 项目与科研 / 3. 个人实践经历」三类清晰分层（默认保底留 2 段实习 + 高相关项目与实践共 6 条，可自由增删）。")
+                st.caption("V3.0 按「JD 核心要求覆盖优先 + 满额冗余置换」动态精选，拒绝硬凑低相关经历；你拥有最终增删决定权。")
 
-                # 0 成本投前硬门槛预检（届别 / 学历 / 最短实习时长），花钱生成前提前告警！
+                # V3.0 双轴投前诊断（轴 1 = 硬资格 PASS/FAIL/待确认；轴 2 = 机会匹配度 垂直/可迁移/较弱）
                 _elig_struct = st.session_state.get("eligibility_result")
+                _sel_for_fit = st.session_state.get("selection_result") or {}
+                _opp_fit = _sel_for_fit.get("opportunity_fit") or {}
+                _fit_lbl = _opp_fit.get("label") or "评估中"
+                _fit_cov = _opp_fit.get("covered_requirements") or []
+                _fit_all = _sel_for_fit.get("jd_core_requirements") or []
+                _fit_note = f"（核心需求覆盖 {len(_fit_cov)}/{len(_fit_all)}）" if _fit_all else ""
+
                 if isinstance(_elig_struct, dict) and _elig_struct.get("verdict"):
                     _v = _elig_struct["verdict"]
+                    st.markdown(
+                        f"<div style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:7px 11px;margin-bottom:8px;font-size:12.5px;color:#1E293B;'>"
+                        f"<b>双轴投前诊断</b> · 轴1 硬资格：<code>{_v}</code> ｜ 轴2 机会匹配度：<code>{html_lib.escape(_fit_lbl)}</code> {html_lib.escape(_fit_note)}"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
                     if _v == "FAIL":
                         _fl = [f"- **{w['title']}**：{w['detail']}" for w in (_elig_struct.get("failed_clauses") or [])]
                         _cl = [f"- *[待确认]* **{w['title']}**：{w['detail']}" for w in (_elig_struct.get("needs_confirmation_clauses") or [])]
-                        st.error("🚫 **岗位硬门槛不满足（FAIL — 建议先核实资格再决定是否生成）**\n\n" + "\n".join(_fl + _cl))
+                        st.error("🚫 **岗位硬门槛不满足（FAIL — 建议核实硬性条件后再决定是否继续生成）**\n\n" + "\n".join(_fl + _cl))
                     elif _v == "NEEDS_CONFIRMATION":
                         _cl = [f"- **{w['title']}**：{w['detail']}" for w in (_elig_struct.get("needs_confirmation_clauses") or [])]
-                        st.warning("⚠️ **部分硬门槛信息未知，需人工确认（NEEDS_CONFIRMATION）**\n\n" + "\n".join(_cl))
+                        st.warning("⚠️ **部分硬门槛信息未知或待核实（NEEDS_CONFIRMATION — 绝不静默放行）**\n\n" + "\n".join(_cl))
                 else:
-                    _edu_cards_pre = [c for c in cards if c["meta"].get("category") == "education"]
-                    _elig_warns = check_jd_eligibility(
-                        st.session_state["jd_text"], _edu_cards_pre, user_profile, all_cards=cards
-                    )
-                    if _elig_warns:
-                        warn_lines = [f"- **{w['title']}**：{w['detail']}" for w in _elig_warns]
-                        st.warning("⚠️ **岗位硬门槛预检预警（生成简历前建议先确认资格）**\n\n" + "\n".join(warn_lines))
+                    st.warning("⚠️ **入口资格硬门槛尚未完成结构化核验（NEEDS_CONFIRMATION）**：请先人工核对岗位届别、语言与时间要求。")
+
+                if _opp_fit.get("level") == "weak":
+                    st.info("💡 **跨行诚实提示**：当前事实库与本岗核心要求直接重叠较少，系统已拒绝硬凑无关卡片；若确认继续，将生成保守可迁移版本并明确提示缺口。")
 
                 col_sel, col_gap = st.columns([1.28, 1], gap="large")
                 with col_sel:
@@ -1898,17 +1933,20 @@ if st.session_state["view_mode"] == "agent":
                 unsafe_allow_html=True,
             )
 
-            if audit["zero_hallucination_pass"]:
+            if audit.get("integrity_pass", audit["zero_hallucination_pass"]):
                 st.markdown(
-                    f'<div class="status-bar status-pass"><strong>确定性反幻觉校验通过</strong> · 0 脑补数字 · 0 虚构硬技能 · 重构成本 ${tres["stats"]["cost_usd"]}</div>',
+                    f'<div class="status-bar status-pass"><strong>V3.0 统一完整性校验通过</strong> · 0 硬幻觉 · 已选经历与关键证据锚点 100% 保留 · 重构成本 ${tres["stats"]["cost_usd"]}</div>',
                     unsafe_allow_html=True,
                 )
             else:
+                _miss_ev_bar = [f"{m['title']}({m['anchor']})" for m in (audit.get("missing_key_evidence") or [])]
                 st.markdown(
-                    f'<div class="status-bar status-warn"><strong>反幻觉拦截提醒（{audit["hallucination_count"]} 处）</strong> · '
-                    f'脑补数字: {audit.get("hallucinated_numbers", [])} · '
-                    f'虚构技能: {audit.get("hallucinated_skills", [])} · '
-                    f'未授权承诺/无依据声明: {audit.get("hallucinated_claims", [])}</div>',
+                    f'<div class="status-bar status-warn"><strong>完整性/反幻觉拦截提醒</strong> · '
+                    f'数字: {audit.get("hallucinated_numbers", [])} · '
+                    f'技能: {audit.get("hallucinated_skills", [])} · '
+                    f'越界声明: {audit.get("hallucinated_claims", [])} · '
+                    f'漏选卡片: {audit.get("missing_selected_cards", [])} · '
+                    f'缺失关键锚点: {_miss_ev_bar}</div>',
                     unsafe_allow_html=True,
                 )
 
@@ -1970,6 +2008,7 @@ if st.session_state["view_mode"] == "agent":
                                         "out_dir": out_dir,
                                         "tailor_result": st.session_state["tailor_result"],
                                         "base_snap": base_snap,
+                                        "evidence_matrix": list(st.session_state.get("active_evidence_matrix") or []),
                                     },
                                 )
                                 st.rerun()
@@ -2064,11 +2103,12 @@ if st.session_state["view_mode"] == "agent":
                         else ("V1 / V2 持平（默认采用 V2）" if (reg_winner == "tie" and auto_picked == "V2")
                               else f"默认保留 V1（{rollback_reason}）")
                     )
-                    cls_bar = "status-pass" if (rm["audit"]["zero_hallucination_pass"] and reg_winner != "original") else "status-warn"
+                    _rm_ok = rm["audit"].get("integrity_pass", rm["audit"]["zero_hallucination_pass"])
+                    cls_bar = "status-pass" if (_rm_ok and reg_winner != "original") else "status-warn"
                     audit_str = (
-                        "PASS (0违规)"
-                        if rm["audit"]["zero_hallucination_pass"]
-                        else f"拦截 {rm['audit']['hallucination_count']} 处"
+                        "PASS (0违规·关键证据完整)"
+                        if _rm_ok
+                        else f"完整性未通过 (幻觉 {rm['audit']['hallucination_count']} 处 / 缺失锚点 {len(rm['audit'].get('missing_key_evidence') or [])} 处)"
                     )
                     v1_sc = _fmt_ab_scores(rm["ab"].get("scores_original"))
                     v2_sc = _fmt_ab_scores(rm["ab"].get("scores_tailored"))
@@ -2177,34 +2217,49 @@ if st.session_state["view_mode"] == "agent":
                     ]
                     or list(cards)
                 ) + _live_interest_cards + _live_ephemeral_cards
-                _live_audit = verify_anti_hallucination(
+                _live_sel_exp_cards = [c for c in cards if c["meta"]["id"] in _live_sel_ids]
+                _live_ev_matrix = (
+                    st.session_state.get("active_evidence_matrix")
+                    or [
+                        em for em in ((st.session_state.get("selection_result") or {}).get("evidence_matrix") or [])
+                        if em.get("id") in _live_sel_ids
+                    ]
+                )
+                _live_audit = verify_resume_integrity(
                     st.session_state["edited_resume_md"],
                     _live_source_cards,
+                    selected_cards=_live_sel_exp_cards,
+                    evidence_matrix=_live_ev_matrix,
                     all_vault_cards=list(cards) + _live_interest_cards + _live_ephemeral_cards,
                     language=lang,
                 )
-                _export_locked = not _live_audit["zero_hallucination_pass"]
+                _export_locked = not _live_audit["integrity_pass"]
                 _override_export = False
                 if _export_locked:
                     _flagged_parts = []
                     if _live_audit.get("hallucinated_numbers"):
-                        _flagged_parts.append(f"未入库数字：`{', '.join(_live_audit['hallucinated_numbers'])}`")
+                        _flagged_parts.append(f"未入库/错位数字：`{', '.join(_live_audit['hallucinated_numbers'])}`")
                     if _live_audit.get("hallucinated_skills"):
-                        _flagged_parts.append(f"未入库硬技能：`{', '.join(_live_audit['hallucinated_skills'])}`")
+                        _flagged_parts.append(f"未入库/已否定硬技能：`{', '.join(_live_audit['hallucinated_skills'])}`")
                     if _live_audit.get("hallucinated_claims"):
-                        _flagged_parts.append(f"未授权到岗/现居承诺：`{', '.join(_live_audit['hallucinated_claims'])}`")
+                        _flagged_parts.append(f"越界声明/中英混杂：`{', '.join(_live_audit['hallucinated_claims'])}`")
+                    if _live_audit.get("missing_selected_card_titles"):
+                        _flagged_parts.append(f"漏写已选经历：`{', '.join(_live_audit['missing_selected_card_titles'])}`")
+                    if _live_audit.get("missing_key_evidence"):
+                        _mev_txt = ", ".join(f"{m['title']}「{m['anchor']}」" for m in _live_audit["missing_key_evidence"])
+                        _flagged_parts.append(f"丢失锁定核心证据锚点：`{_mev_txt}`")
                     st.error(
-                        f"硬幻觉导出门锁已拦截（共 {_live_audit['hallucination_count']} 处）："
+                        "导出前统一完整性硬门锁已拦截："
                         + "；".join(_flagged_parts)
-                        + "。请先在上方文本框删改，或核实真实性后勾选下方解锁。"
+                        + "。请先在上方文本框修正/补回，或人工核实后勾选下方临时解锁。"
                     )
                     _override_export = st.checkbox(
-                        "我已人工核实上述内容属实，临时解锁导出 PDF",
+                        "我已人工核实上述内容/证据取舍无误，临时解锁导出 PDF",
                         value=False,
                         key=f"unlock_export_{st.session_state['job_id']}",
                     )
                 else:
-                    st.success("导出前硬幻觉实时复检通过（0 违规，可放心导出）")
+                    st.success("导出前统一完整性实时复检通过（0 幻觉 · 已选经历与核心证据锚点完整，可放心导出）")
 
                 if st.button(
                     "确认无误，导出最终 1 页纸 PDF",

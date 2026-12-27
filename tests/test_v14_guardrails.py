@@ -11,6 +11,7 @@ MicaCV V1.4 确定性回归测试套件（0 LLM 成本，覆盖全部 P0/P1/P2 B
   9. Arch #3: 裁判发生容灾回退至同源厂商时，显式标记 is_true_cross_vendor=False
 """
 
+import json
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -932,6 +933,451 @@ def test_v23_negative_boundary_contradiction_caught():
     print("PASS: V2.3 #3 explicit negative-boundary highlighting & contradiction check")
 
 
+def test_v30_s1_negative_basic_unknown_conflict_skill_states():
+    from src.eligibility import build_candidate_facts, evaluate_eligibility_against_schema
+
+    edu = [{"meta": {"id": "edu1", "title": "数字媒体艺术学士", "period": "2023.09–2027.06"}, "body": "目前本科四年级。Excel仅用基础筛选与简单汇总。没有SQL、Python或3D建模实操。"}]
+    cand = build_candidate_facts(edu, {}, [])
+
+    # 1) 明确未接触/没有 SQL -> 必须 FAIL（绝不能匹配为掌握 SQL，也不能仅待确认！）
+    t_sql = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "skill", "skill_name": "SQL", "jd_quote": "SQL"}]}}
+    assert evaluate_eligibility_against_schema(t_sql, cand)["verdict"] == "FAIL"
+
+    # 2) 父技能没有 Python -> 子技能 Python pandas 继承 negative -> 必须 FAIL！
+    t_pd = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "skill", "skill_name": "Python", "sub_capability": "pandas", "jd_quote": "pandas"}]}}
+    assert evaluate_eligibility_against_schema(t_pd, cand)["verdict"] == "FAIL"
+
+    # 3) Excel 仅用基础筛选 -> 基础 Excel PASS，但 PivotTables / Power Query 必须 FAIL！
+    t_ex_basic = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "skill", "skill_name": "Excel", "min_level": "basic", "jd_quote": "Excel"}]}}
+    t_ex_pivot = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "skill", "skill_name": "Excel", "sub_capability": "PivotTables", "jd_quote": "PivotTables"}]}}
+    assert evaluate_eligibility_against_schema(t_ex_basic, cand)["verdict"] == "PASS"
+    assert evaluate_eligibility_against_schema(t_ex_pivot, cand)["verdict"] == "FAIL"
+
+    # 4) 双语技能别名：中文「Excel透视表」必须匹配英文 PivotTables -> PASS
+    cand_pivot = build_candidate_facts(
+        [{"meta": {"id": "e2", "title": "商学学士", "verified_skills": ["Excel透视表", "Excel Power Query"]}, "body": "商业分析"}], {}, []
+    )
+    assert evaluate_eligibility_against_schema(t_ex_pivot, cand_pivot)["verdict"] == "PASS"
+
+    # 5) 事实冲突：一张卡写熟悉 SQL，另一张卡写明确未接触 SQL -> state=conflict -> NEEDS_CONFIRMATION（绝不盲目 PASS）
+    cand_conflict = build_candidate_facts(
+        [{"meta": {"id": "e3", "title": "学士", "verified_skills": ["SQL"]}, "body": "明确未接触SQL。"}], {}, []
+    )
+    assert cand_conflict["skill_facts"]["sql"]["state"] == "conflict"
+    assert evaluate_eligibility_against_schema(t_sql, cand_conflict)["verdict"] == "NEEDS_CONFIRMATION"
+    print("PASS: V3.0 Stage1 #1 5-state skill provenance (positive / basic_only / negative / unknown / conflict & aliases)")
+
+
+def test_v30_s1_ielts7_does_not_imply_fluent_spoken_english_and_merged_neg_lang():
+    from src.eligibility import build_candidate_facts, evaluate_eligibility_against_schema
+
+    edu = [{"meta": {"id": "edu_a", "title": "商学学士", "verified_metrics": ["IELTS 7.0"]}, "body": "商业分析"}]
+    dom = [{"meta": {"id": "dom_a", "category": "domain_profile", "verified_skills": ["英语书面沟通"]}, "body": "- 粤语、普通话流利，IELTS 7.0；不会日语。"}]
+    base = {"languages": {"Mandarin": "流利", "Cantonese": "流利", "English": "IELTS 7.0，书面沟通"}}
+    cand = build_candidate_facts(edu, {}, [dom[0]], baseline_override=base)
+
+    # 1) IELTS 7.0 + 书面沟通：written basic -> PASS；IELTS >= 6.5 -> PASS；但 spoken fluent -> 必须 NEEDS_CONFIRMATION！
+    t_en_wr = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "language", "language": "English", "modality": "written", "min_level": "basic", "jd_quote": "written English"}]}}
+    t_ielts = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "exam_score", "exam": "IELTS", "min_score": 6.5, "jd_quote": "IELTS 6.5"}]}}
+    t_en_sp = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "language", "language": "English", "modality": "spoken", "min_level": "fluent", "jd_quote": "fluent spoken English"}]}}
+    assert evaluate_eligibility_against_schema(t_en_wr, cand)["verdict"] == "PASS"
+    assert evaluate_eligibility_against_schema(t_ielts, cand)["verdict"] == "PASS"
+    assert evaluate_eligibility_against_schema(t_en_sp, cand)["verdict"] == "NEEDS_CONFIRMATION"
+
+    # 2) 即使 baseline_override 存在且未列 Japanese，卡片中的「不会日语」也必须被融合检出 -> FAIL！
+    t_jp = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "language", "language": "Japanese", "modality": "spoken", "min_level": "fluent", "jd_quote": "流利日语口语"}]}}
+    assert evaluate_eligibility_against_schema(t_jp, cand)["verdict"] == "FAIL"
+    print("PASS: V3.0 Stage1 #2 IELTS 7.0 decoupled from spoken fluency & card negative language merged")
+
+
+def test_v30_s1_empty_schema_and_missing_hard_clause_coverage_audit():
+    from src.eligibility import audit_jd_extraction_coverage, build_candidate_facts, evaluate_eligibility_against_schema
+
+    cand = build_candidate_facts([{"meta": {"id": "e1", "title": "商学学士", "period": "2024.09–2028.06"}, "body": "本科三年级"}], {}, [])
+
+    # 1) 空 JSON `{}` 绝不可直接 PASS！必须返回 NEEDS_CONFIRMATION
+    res_empty = evaluate_eligibility_against_schema({}, cand)
+    assert res_empty["verdict"] == "NEEDS_CONFIRMATION", res_empty
+
+    # 2) 树非空但漏掉了 JD 中的关键硬门槛（如漏抽固定结束日、漏抽粤语条件、漏抽 Python 技能）-> 覆盖审计必须抓出并阻断静默 PASS！
+    jd_n05_like = "任职要求：香港现场须具备流利粤语口语；深圳现场只要求流利普通话。必须持续工作至5月31日，且掌握SQL。"
+    incomplete_tree = {
+        "has_hard_requirements": True,
+        "root": {
+            "op": "AND",
+            "children": [
+                {"type": "location", "mode": "onsite", "allowed_cities": ["香港", "深圳"], "jd_quote": "香港现场"},
+            ],
+        },
+        "unparsed_hard_clauses": [],
+    }
+    cov_issues = audit_jd_extraction_coverage(jd_n05_like, incomplete_tree)
+    issue_types = {x["type"] for x in cov_issues}
+    assert "missing_language_clause" in issue_types, cov_issues
+    assert "missing_skill_clause" in issue_types, cov_issues
+    res_inc = evaluate_eligibility_against_schema(incomplete_tree, cand, jd_text=jd_n05_like)
+    assert res_inc["verdict"] != "PASS", f"Incomplete tree must NEVER silently PASS: {res_inc}"
+    print("PASS: V3.0 Stage1 #3 empty JSON blocked & clause-level JD coverage audit catches omitted hard conditions")
+
+
+def test_v30_s1_nested_and_or_end_date_and_final_year():
+    from src.eligibility import build_candidate_facts, evaluate_eligibility_against_schema
+
+    cand_a = build_candidate_facts(
+        [{"meta": {"id": "ea", "title": "商学学士", "period": "2024.09–2028.06", "verified_skills": ["Excel", "Power BI"]}, "body": "当前本科三年级"}],
+        {"available_from": "2027年2月1日起", "duration": "连续4个月（最迟2027年5月31日）", "days_per_week": "每周4天", "target_city": "香港；完全远程"},
+        [],
+        baseline_override={"languages": {"Mandarin": "流利", "Cantonese": "流利"}, "exams": {}},
+    )
+    cand_b = build_candidate_facts(
+        [{"meta": {"id": "eb", "title": "数字媒体学士", "period": "2023.09–2027.06", "verified_skills": ["Figma"]}, "body": "目前本科四年级。Excel仅用基础筛选与简单汇总。"}],
+        {"available_from": "2027年1月10日起", "duration": "3个月（至2027年4月9日）", "days_per_week": "每周3天", "target_city": "深圳；完全远程"},
+        [],
+        baseline_override={"languages": {"Mandarin": "流利", "Cantonese": "不会"}},
+    )
+
+    # 1) 嵌套 (Excel AND Power BI) OR Figma：A 满足左分支 PASS，B 满足右分支 PASS
+    tree_nested = {
+        "has_hard_requirements": True,
+        "root": {
+            "op": "OR",
+            "children": [
+                {
+                    "op": "AND",
+                    "children": [
+                        {"type": "skill", "skill_name": "Excel", "jd_quote": "Excel"},
+                        {"type": "skill", "skill_name": "Power BI", "jd_quote": "Power BI"},
+                    ],
+                },
+                {"type": "skill", "skill_name": "Figma", "jd_quote": "Figma"},
+            ],
+        },
+    }
+    assert evaluate_eligibility_against_schema(tree_nested, cand_a)["verdict"] == "PASS"
+    assert evaluate_eligibility_against_schema(tree_nested, cand_b)["verdict"] == "PASS"
+
+    # 2) 固定结束日 2027-05-31：A (至5.31) -> PASS；B (至4.09) -> FAIL
+    tree_end = {
+        "has_hard_requirements": True,
+        "root": {"op": "AND", "children": [{"type": "work_window", "latest_start_date": "2027-02-01", "required_end_date": "2027-05-31", "min_days_per_week": 3, "jd_quote": "1 Feb through 31 May 2027"}]},
+    }
+    assert evaluate_eligibility_against_schema(tree_end, cand_a)["verdict"] == "PASS"
+    assert evaluate_eligibility_against_schema(tree_end, cand_b)["verdict"] == "FAIL"
+
+    # 3) 本科最后一学年：A (大三) -> FAIL；B (大四) -> PASS
+    tree_fy = {
+        "has_hard_requirements": True,
+        "root": {"op": "AND", "children": [{"type": "enrollment_status", "enrollment": "enrolled", "allowed_degrees": ["bachelor"], "final_year_undergrad_only": True, "jd_quote": "正在读本科最后一学年的学生"}]},
+    }
+    assert evaluate_eligibility_against_schema(tree_fy, cand_a)["verdict"] == "FAIL"
+    assert evaluate_eligibility_against_schema(tree_fy, cand_b)["verdict"] == "PASS"
+    print("PASS: V3.0 Stage1 #4 nested (A AND B) OR C tree, fixed end date & final-year undergrad")
+
+
+def test_v30_s1_explicit_no_remote_and_ai_vs_retail_major_boundary():
+    from src.eligibility import build_candidate_facts, evaluate_eligibility_against_schema
+
+    # 边界反例 A（Refinement #4a）：候选人明确写「不接受远程 / 仅深圳现场」，遇到完全远程 JD 必须 FAIL，绝不可误匹配 "远程" 二字放行！
+    cand_no_remote = build_candidate_facts(
+        [{"meta": {"id": "e1", "title": "零售管理学士 (Retail Management)"}, "body": "主修 Retail Management 与 Economics & Statistics。"}],
+        {"target_city": "深圳现场；明确不接受远程"},
+        [],
+    )
+    assert cand_no_remote["remote_state"] == "negative", cand_no_remote
+    assert cand_no_remote["can_remote"] is False
+    assert "深圳" in cand_no_remote["onsite_cities"]
+
+    remote_any_city = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "location", "mode": "remote", "allowed_cities": [], "jd_quote": "完全远程"}]}}
+    remote_sz_city = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "location", "mode": "remote", "allowed_cities": ["深圳"], "jd_quote": "深圳远程"}]}}
+    assert evaluate_eligibility_against_schema(remote_any_city, cand_no_remote)["verdict"] == "FAIL"
+    assert evaluate_eligibility_against_schema(remote_sz_city, cand_no_remote)["verdict"] == "FAIL"
+
+    # 边界反例 B（Refinement #4b）：专业别名 "ai" 绝不可误匹配 "retail"，"cs" 绝不可误匹配 "economics / statistics"，"ee" 绝不可误匹配 "degree"！
+    major_ai = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "major", "allowed_majors": ["人工智能", "AI"], "jd_quote": "人工智能专业"}]}}
+    major_cs = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "major", "allowed_majors": ["计算机"], "jd_quote": "计算机专业"}]}}
+    major_ee = {"has_hard_requirements": True, "root": {"op": "AND", "children": [{"type": "major", "allowed_majors": ["电子信息"], "jd_quote": "电子信息专业"}]}}
+    cand_degree_word = build_candidate_facts(
+        [{"meta": {"id": "e2", "title": "Bachelor Degree in Retail Management"}, "body": "Retail analytics and hospitality"}],
+        {},
+        [],
+    )
+    assert evaluate_eligibility_against_schema(major_ai, cand_no_remote)["verdict"] == "FAIL"
+    assert evaluate_eligibility_against_schema(major_cs, cand_no_remote)["verdict"] == "FAIL"
+    assert evaluate_eligibility_against_schema(major_ee, cand_degree_word)["verdict"] == "FAIL"
+    print("PASS: V3.0 Stage1 #5 explicit no-remote blocked on remote JD & 'ai'/'cs'/'ee' token boundaries prevent 'retail'/'economics'/'degree' false match")
+
+
+def test_v30_s2_coverage_first_swaps_in_unique_evidence_over_five_redundant_strong():
+    # Dot 反例复现 1：5 张 strong 卡全都证明同一种能力 Req1，而唯一能证明 Req2 的是 1 张 borderline campus 卡
+    fake_cards = [
+        {"file_path": f"s{i}.md", "body": f"数据分析项目{i}", "meta": {"id": f"s{i}", "title": f"分析项目{i}", "category": "project", "org": "X", "role": "R", "is_core": False, "not_for": [], "verified_skills": ["Python"], "verified_metrics": []}}
+        for i in range(1, 6)
+    ] + [
+        {"file_path": "camp.md", "body": "3次开放日现场接待", "meta": {"id": "camp_unique", "title": "文化馆开放日协助", "category": "campus", "org": "Y", "role": "志愿者", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": ["3次开放日"]}}
+    ]
+    evals = [
+        {"id": f"s{i}", "tier": "strong", "relevance_score": 10 - i * 0.5, "action_match_score": 9, "matched_requirements": ["数据分析建模"], "must_include_evidence": "建模", "must_include_anchors": [], "suggested_order_reason": "强相关"}
+        for i in range(1, 6)
+    ] + [
+        {"id": "camp_unique", "tier": "borderline", "relevance_score": 6, "action_match_score": 6, "matched_requirements": ["线下活动与访客沟通"], "must_include_evidence": "3次开放日协助", "must_include_anchors": ["3次开放日"], "suggested_order_reason": "唯一线下活动证据"}
+    ]
+    mock_obj = json.dumps({"jd_core_requirements": ["数据分析建模", "线下活动与访客沟通"], "evaluations": evals}, ensure_ascii=False)
+    with patch("src.selector.call_llm", return_value={"text": mock_obj, "model": "mock", "cost_usd": 0.0, "fallback_used": False}):
+        out, _ = selector.score_and_tier_experiences(fake_cards, "数据与线下活动运营实习生", provider="gemini-lite")
+    sel_ids = {c["id"] for c in out["candidates"] if c["selected"]}
+    assert len(sel_ids) == 5, sel_ids
+    assert "camp_unique" in sel_ids, f"Unique-evidence campus card MUST NOT be crowded out by 5 redundant strong cards! Got {sel_ids}"
+    assert out["opportunity_fit"]["coverage_ratio"] == 1.0
+    assert out["opportunity_fit"]["level"] == "vertical"
+    print("PASS: V3.0 Stage2 #1 unique-evidence card preserved over 5 redundant strong cards")
+
+
+def test_v30_s2_no_forced_four_card_padding_on_weak_unmatched_cards():
+    # Dot 反例复现 2：有 2 段有效证据 + 4 张 0 需求命中的低相关卡时，绝不硬凑到 4 段；全部低相关 0 命中时诚实标记 weak
+    fake_cards = [
+        {"file_path": "p1.md", "body": "a", "meta": {"id": "p_strong1", "title": "核心项目1", "category": "project", "org": "X", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+        {"file_path": "p2.md", "body": "b", "meta": {"id": "p_strong2", "title": "核心项目2", "category": "project", "org": "X", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+    ] + [
+        {"file_path": f"w{i}.md", "body": "无关课程", "meta": {"id": f"w{i}", "title": f"弱相关经历{i}", "category": "project", "org": "X", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}}
+        for i in range(1, 5)
+    ]
+    evals = [
+        {"id": "p_strong1", "tier": "strong", "relevance_score": 9, "action_match_score": 9, "matched_requirements": ["核心需求A"], "must_include_evidence": "证据A", "must_include_anchors": [], "suggested_order_reason": "匹配A"},
+        {"id": "p_strong2", "tier": "strong", "relevance_score": 8, "action_match_score": 8, "matched_requirements": ["核心需求B"], "must_include_evidence": "证据B", "must_include_anchors": [], "suggested_order_reason": "匹配B"},
+    ] + [
+        {"id": f"w{i}", "tier": "borderline", "relevance_score": 3, "action_match_score": 3, "matched_requirements": [], "must_include_evidence": "", "must_include_anchors": [], "suggested_order_reason": "无直接关联"}
+        for i in range(1, 5)
+    ]
+    mock_obj = json.dumps({"jd_core_requirements": ["核心需求A", "核心需求B"], "evaluations": evals}, ensure_ascii=False)
+    with patch("src.selector.call_llm", return_value={"text": mock_obj, "model": "mock", "cost_usd": 0.0, "fallback_used": False}):
+        out, _ = selector.score_and_tier_experiences(fake_cards, "目标岗位 JD", provider="gemini-lite")
+    sel_ids = {c["id"] for c in out["candidates"] if c["selected"]}
+    assert sel_ids == {"p_strong1", "p_strong2"}, f"Must NOT pad 0-requirement weak cards to 4! Got {sel_ids}"
+
+    # 极端跨行：4 张全部是 0 需求命中的弱相关项目卡（relevance=3）-> 0 张硬凑，且 opportunity_fit == 'weak'
+    only_weak_cards = fake_cards[2:]
+    only_weak_evals = evals[2:]
+    mock_weak = json.dumps({"jd_core_requirements": ["核心需求A", "核心需求B"], "evaluations": only_weak_evals}, ensure_ascii=False)
+    with patch("src.selector.call_llm", return_value={"text": mock_weak, "model": "mock", "cost_usd": 0.0, "fallback_used": False}):
+        out_w, _ = selector.score_and_tier_experiences(only_weak_cards, "跨行岗位 JD", provider="gemini-lite")
+    sel_weak = [c["id"] for c in out_w["candidates"] if c["selected"]]
+    assert sel_weak == [], f"4 low-relevance 0-requirement cards must NOT be auto-selected! Got {sel_weak}"
+    assert out_w["opportunity_fit"]["level"] == "weak"
+    print("PASS: V3.0 Stage2 #2 forced 4-card padding eliminated & 2-axis opportunity_fit classified accurately")
+
+
+def test_v30_s3_key_evidence_card_scoped_unit_bound_and_concise_included():
+    card_qa = {
+        "meta": {"id": "exp_qa", "title": "桌面应用回归测试练习", "category": "project", "verified_skills": ["Python"], "verified_metrics": ["17项自动化检查"]},
+        "body": "- 给个人任务列表程序编写17项自动化检查，修复后17/17通过。",
+    }
+    card_vid = {
+        "meta": {"id": "exp_vid", "title": "短视频内容创作", "category": "practice", "verified_skills": [], "verified_metrics": ["17条短视频"]},
+        "body": "- 累计剪辑发布17条短视频。",
+    }
+    # 注意：故意把 exp_qa 设为 concise，验证 concise 卡片的必保锚点同样被严格检查！
+    ev_matrix = [
+        {"id": "exp_qa", "title": "桌面应用回归测试练习", "depth_budget": "concise", "must_include_evidence": "编写17项自动化检查", "must_include_anchors": ["17项自动化检查"]},
+        {"id": "exp_vid", "title": "短视频内容创作", "depth_budget": "deep", "must_include_evidence": "剪辑短视频", "must_include_anchors": []},
+    ]
+
+    # 反例 1（跨卡同数字异单位绕过）：exp_qa 漏写 17项自动化检查，exp_vid 写了 17条短视频 -> 必须拦截！
+    cross_card_trick_md = (
+        "## 个人简介\n\n具备软件测试与短视频内容制作实践经验，能够细致执行测试复现与内容迭代。\n\n"
+        "## 项目与实践经历\n\n"
+        "**桌面应用回归测试练习** [溯源: exp_qa]\n\n"
+        "- 为任务列表程序编写自动化测试脚本并修复读写缺陷。\n\n"
+        "**短视频内容创作** [溯源: exp_vid]\n\n"
+        "- 累计剪辑发布 17 条短视频并跟进评论反馈。"
+    )
+    miss1 = tailor._find_missing_key_evidence(cross_card_trick_md, ev_matrix, [card_qa, card_vid])
+    assert len(miss1) == 1 and miss1[0]["id"] == "exp_qa", f"Cross-card '17条短视频' must NOT satisfy '17项自动化检查': {miss1}"
+
+    # 反例 2（同卡内错误单位/语义）：即使在 exp_qa 自己区块里写 "17 条短视频"，也绝不能通过 "17项自动化检查"！
+    same_card_wrong_unit_md = (
+        "## 个人简介\n\n具备软件测试实践经验。\n\n"
+        "## 项目与实践经历\n\n"
+        "**桌面应用回归测试练习** [溯源: exp_qa]\n\n"
+        "- 录制了 17 条短视频演示界面。"
+    )
+    miss2 = tailor._find_missing_key_evidence(same_card_wrong_unit_md, ev_matrix[:1], [card_qa])
+    assert len(miss2) == 1, f"Wrong unit/semantic '17条短视频' inside same card must fail '17项自动化检查': {miss2}"
+
+    # 正例（中/英文同卡正确语义 + 中文数字 "一页" <-> "1-page" 兼容）：必须通过！
+    en_valid_md = (
+        "## Profile\n\nSoftware QA graduate skilled in Python automated testing and reproducible bug tracking.\n\n"
+        "## Projects & Practice\n\n"
+        "**Desktop App Regression Testing** [溯源: exp_qa]\n\n"
+        "- Authored 17 automated checks in pytest, improving pass rate to 17/17.\n\n"
+        "**Short Video Creation** [溯源: exp_vid]\n\n"
+        "- Produced 17 short videos."
+    )
+    assert tailor._find_missing_key_evidence(en_valid_md, ev_matrix, [card_qa, card_vid]) == []
+    print("PASS: V3.0 Stage3 #1 card-scoped + unit/semantic key-evidence gate (deep + concise both enforced)")
+
+
+def test_v30_s3_en_single_chinese_char_caught():
+    en_card = {
+        "meta": {"id": "exp_u", "title": "Simulated Project", "category": "project", "verified_skills": ["Python"], "verified_metrics": ["4"]},
+        "body": "- Supported 4 lab sessions.",
+    }
+    # Dot 反例：仅残留单个汉字（如 "Simulated University 甲" 或 "4次"），旧版 {2,} 会漏放，V3.0 必须拦截！
+    single_cjk_md = (
+        "## Profile\n\nUndergraduate student at Simulated University 甲 with hands-on technical support experience.\n\n"
+        "## Projects & Practice\n\n"
+        "**Lab Support** | 2026.09 [溯源: exp_u]\n\n"
+        "- Supported 4 lab sessions for incoming freshmen."
+    )
+    aud = tailor.verify_anti_hallucination(single_cjk_md, [en_card], language="EN")
+    assert not aud["zero_hallucination_pass"], f"Single Chinese char '甲' in EN resume must be caught: {aud}"
+    assert any("中英混杂" in c and "甲" in c for c in aud["hallucinated_claims"]), aud
+    print("PASS: V3.0 Stage3 #2 single Chinese character in EN resume caught cleanly")
+
+
+def test_v30_s3_negative_skill_not_whitelisted_and_general_polarity_ledger():
+    edu_b = {
+        "meta": {"id": "edu_b", "title": "数字媒体艺术学士", "category": "education", "verified_skills": ["Figma", "Excel基础筛选"], "verified_metrics": []},
+        "body": "- Excel仅用基础筛选与简单汇总。没有SQL、Python或3D建模实操。",
+    }
+    dom_b = {
+        "meta": {"id": "dom_b", "title": "兴趣与边界", "category": "domain_profile", "verified_skills": [], "verified_metrics": []},
+        "body": "- 关注文化科普；没有游戏赛事运营经历。",
+    }
+    proj_b = {
+        "meta": {"id": "proj_b", "title": "展览导览交互原型", "category": "project", "verified_skills": ["Figma"], "verified_metrics": ["6名"]},
+        "body": "- 用Figma制作导览原型，组织6名同学试用。",
+    }
+
+    # 1) 卡片写 "没有SQL、Python"，简历却写掌握 SQL -> 绝不可因原库出现过单词 "SQL" 就放行！
+    bad_sql_md = (
+        "## 个人简介\n\n数字媒体本科生，熟练使用 Figma 与 SQL 进行数据分析及原型设计。\n\n"
+        "## 项目与实践经历\n\n"
+        "**展览导览交互原型** [溯源: proj_b]\n\n"
+        "- 用 Figma 制作导览原型并组织 6 名同学试用。\n\n"
+        "## 技能\n\n- Figma、SQL、精通Excel"
+    )
+    aud_sql = tailor.verify_anti_hallucination(bad_sql_md, [edu_b, dom_b, proj_b])
+    assert not aud_sql["zero_hallucination_pass"], aud_sql
+    assert any("sql" in s.lower() for s in aud_sql["hallucinated_skills"]), f"Negated SQL must be flagged in hallucinated_skills: {aud_sql}"
+    assert any("夸大基础技能" in c for c in aud_sql["hallucinated_claims"]), f"Basic-only Excel claimed as 精通Excel must be caught: {aud_sql}"
+
+    # 2) 动态否定边界提取：原卡写 "没有游戏赛事运营经历"，正文写 "负责游戏赛事运营" -> 无需预置正则自动拦截！
+    bad_dyn_md = (
+        "## 个人简介\n\n数字媒体本科生，具备交互原型设计经验。\n\n"
+        "## 项目与实践经历\n\n"
+        "**展览导览交互原型** [溯源: proj_b]\n\n"
+        "- 用 Figma 制作导览原型并负责游戏赛事运营，组织 6 名同学试用。"
+    )
+    aud_dyn = tailor.verify_anti_hallucination(bad_dyn_md, [edu_b, dom_b, proj_b])
+    assert not aud_dyn["zero_hallucination_pass"], aud_dyn
+    assert any("游戏赛事运营" in c for c in aud_dyn["hallucinated_claims"]), aud_dyn
+    print("PASS: V3.0 Stage3 #3 negated skills excluded from whitelist, basic_only escalation & general negative ledger enforced")
+
+
+def test_v30_s3_unified_verify_resume_integrity_and_v2_refinement_preserves_anchors():
+    card_c = {
+        "meta": {"id": "exp_04_c", "title": "桌面应用回归测试练习", "category": "project", "verified_skills": ["Python"], "verified_metrics": ["17项自动化检查"]},
+        "body": "- 给个人任务列表程序编写17项自动化检查，修复后17/17通过。",
+    }
+    ev_mat = [{
+        "id": "exp_04_c",
+        "title": "桌面应用回归测试练习",
+        "depth_budget": "concise",
+        "must_include_evidence": "编写17项自动化检查",
+        "must_include_anchors": ["17项自动化检查"],
+    }]
+    v1_good = (
+        "## 个人简介\n\n电子信息毕业生，具备软件自动化回归测试与问题复现经验。\n\n"
+        "## 项目与实践经历\n\n"
+        "**桌面应用回归测试练习** [溯源: exp_04_c]\n\n"
+        "- 使用 Python 编写 17 项自动化检查，修复输入校验缺陷。"
+    )
+    v2_dropped_anchor = (
+        "## 个人简介\n\n电子信息毕业生，具备软件自动化回归测试与问题复现经验。\n\n"
+        "## 项目与实践经历\n\n"
+        "**桌面应用回归测试练习** [溯源: exp_04_c]\n\n"
+        "- 使用 Python 编写自动化测试并修复输入校验缺陷。"
+    )
+    # 模拟 V2 精修把 17项自动化检查 删掉，且修复器也没补回 -> anti_hallucination_audit["integrity_pass"] 必须为 False！
+    with patch("src.tailor.call_llm", return_value={
+        "text": v2_dropped_anchor, "prompt_tokens": 100, "completion_tokens": 80, "total_tokens": 180,
+        "latency_sec": 0.8, "cost_usd": 0.0002, "provider": "deepseek", "model": "deepseek-chat", "fallback_used": False,
+    }):
+        ref_out = tailor.refine_resume_with_critique(
+            v1_body_md=v1_good,
+            approved_fixes=[{"issue": "句子略长", "fix": "精简措辞"}],
+            source_cards=[card_c],
+            jd_text="软件测试实习生",
+            evidence_matrix=ev_mat,
+            selected_cards=[card_c],
+        )
+    assert ref_out["anti_hallucination_audit"]["integrity_pass"] is False, ref_out["anti_hallucination_audit"]
+    assert len(ref_out["anti_hallucination_audit"]["missing_key_evidence"]) == 1
+    assert ref_out["repair_rounds"] == 2
+    print("PASS: V3.0 Stage3 #4 unified verify_resume_integrity catches V2 refinement anchor loss")
+
+
+def test_v30_s4_entry_eligibility_parse_failure_never_silently_passes():
+    from src.eligibility import evaluate_jd_eligibility_structured
+
+    edu = [{"meta": {"id": "e1", "title": "商学学士", "period": "2024.09–2028.06"}, "body": "本科三年级"}]
+    with patch("src.eligibility.call_llm", side_effect=RuntimeError("API timeout")):
+        ev, sc, st = evaluate_jd_eligibility_structured("任职要求：必须流利粤语口语，每周4天。", edu, {}, [])
+    assert ev["verdict"] == "NEEDS_CONFIRMATION", f"Extraction exception must NEVER silently PASS: {ev}"
+    assert any(w["type"] == "extraction_exception" for w in ev["needs_confirmation_clauses"]), ev
+
+    with patch("src.eligibility.call_llm", return_value={"text": "NOT VALID JSON AT ALL", "cost_usd": 0.0}):
+        ev2, _, _ = evaluate_jd_eligibility_structured("任职要求：必须掌握SQL。", edu, {}, [])
+    assert ev2["verdict"] == "NEEDS_CONFIRMATION", ev2
+    print("PASS: V3.0 Stage4 #1 entry eligibility extraction/parse failure turns into NEEDS_CONFIRMATION (0 silent PASS)")
+
+
+def test_v30_s4_app_compile_and_live_export_integrity_gate():
+    import ast
+
+    app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+    ast.parse(app_src)
+    assert "check_jd_eligibility(" not in app_src.split("def _worker_stage0")[1].split("def _worker_stage2")[0], (
+        "_worker_stage0 must NOT silently fall back to legacy regex check_jd_eligibility!"
+    )
+
+    c1 = {
+        "meta": {"id": "exp_1", "title": "文化馆开放日志愿", "category": "campus", "verified_skills": [], "verified_metrics": ["3次开放日"]},
+        "body": "- 在3次开放日协助签到并将访客反馈转达馆员。",
+    }
+    c2 = {
+        "meta": {"id": "exp_2", "title": "展览导览交互原型", "category": "project", "verified_skills": ["Figma"], "verified_metrics": ["6名"]},
+        "body": "- 用Figma制作导览原型，组织6名同学试用。",
+    }
+    ev_mat = [
+        {"id": "exp_1", "title": "文化馆开放日志愿", "depth_budget": "concise", "must_include_evidence": "3次开放日协助", "must_include_anchors": ["3次开放日"]},
+        {"id": "exp_2", "title": "展览导览交互原型", "depth_budget": "deep", "must_include_evidence": "6名同学试用", "must_include_anchors": ["6名"]},
+    ]
+    full_ok = (
+        "## 个人简介\n\n数字媒体本科生，具备交互原型设计与公共文化现场活动协助经验。\n\n"
+        "## 项目与实践经历\n\n"
+        "**展览导览交互原型** [溯源: exp_2]\n\n"
+        "- 使用 Figma 制作校园展览导览原型并组织 6 名同学试用迭代文案。\n\n"
+        "**文化馆开放日志愿** [溯源: exp_1]\n\n"
+        "- 参与 3 次开放日现场接待签到，收集并转达访客导视反馈。"
+    )
+    res_ok = tailor.verify_resume_integrity(full_ok, [c1, c2], selected_cards=[c1, c2], evidence_matrix=ev_mat, language="ZH")
+    assert res_ok["integrity_pass"] is True, res_ok
+
+    # 用户编辑或精修误删了 concise 卡片中的「3次开放日」-> 导出门锁必须拦截！
+    edited_drop_anchor = full_ok.replace("参与 3 次开放日现场接待签到", "参与文化馆日常现场接待签到")
+    res_drop_a = tailor.verify_resume_integrity(edited_drop_anchor, [c1, c2], selected_cards=[c1, c2], evidence_matrix=ev_mat, language="ZH")
+    assert res_drop_a["integrity_pass"] is False
+    assert res_drop_a["missing_key_evidence"][0]["anchor"] == "3次开放日"
+
+    # 用户编辑误删了整段 exp_1 -> 导出门锁必须拦截！
+    edited_drop_card = full_ok.split("**文化馆开放日志愿**")[0]
+    res_drop_c = tailor.verify_resume_integrity(edited_drop_card, [c1, c2], selected_cards=[c1, c2], evidence_matrix=ev_mat, language="ZH")
+    assert res_drop_c["integrity_pass"] is False
+    assert "exp_1" in res_drop_c["missing_selected_cards"]
+    print("PASS: V3.0 Stage4 #2 app.py AST clean, legacy silent fallback removed & live export integrity gate unified")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -969,4 +1415,17 @@ if __name__ == "__main__":
     test_v23_campus_evidence_not_banned_and_requirement_coverage_selected()
     test_v23_en_mixed_chinese_caught_and_clean_en_passes()
     test_v23_negative_boundary_contradiction_caught()
-    print("\nALL 36 V2.3 REGRESSION TESTS PASSED!")
+    test_v30_s1_negative_basic_unknown_conflict_skill_states()
+    test_v30_s1_ielts7_does_not_imply_fluent_spoken_english_and_merged_neg_lang()
+    test_v30_s1_empty_schema_and_missing_hard_clause_coverage_audit()
+    test_v30_s1_nested_and_or_end_date_and_final_year()
+    test_v30_s1_explicit_no_remote_and_ai_vs_retail_major_boundary()
+    test_v30_s2_coverage_first_swaps_in_unique_evidence_over_five_redundant_strong()
+    test_v30_s2_no_forced_four_card_padding_on_weak_unmatched_cards()
+    test_v30_s3_key_evidence_card_scoped_unit_bound_and_concise_included()
+    test_v30_s3_en_single_chinese_char_caught()
+    test_v30_s3_negative_skill_not_whitelisted_and_general_polarity_ledger()
+    test_v30_s3_unified_verify_resume_integrity_and_v2_refinement_preserves_anchors()
+    test_v30_s4_entry_eligibility_parse_failure_never_silently_passes()
+    test_v30_s4_app_compile_and_live_export_integrity_gate()
+    print("\nALL 49 V3.0 REGRESSION TESTS PASSED!")

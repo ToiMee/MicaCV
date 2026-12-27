@@ -9,6 +9,7 @@ AI PM 核心设计：
 """
 
 import re
+from src.eligibility import SKILL_ONTOLOGY, _NEG_CLAUSE_RE, _term_in_text, build_candidate_facts
 from src.llm_client import call_llm
 from src.rubrics import build_rubric_guidance
 
@@ -206,17 +207,120 @@ def _unit_compatible_in_source(num_core: str, unit_raw: str, source_corpus: str)
 
 
 _NEG_BOUNDARY_LINE_RE = re.compile(
-    r"(?:没有|未独立|未曾|未能|未做|未直接|未涉及|不含|不可声称|不能声称|非随机对照|未作归因|仅限|仅中文|no\s+\w+\s+tutorial|cannot\s+claim|not\s+responsible\s+for)",
+    r"(?:没有|未独立|未曾|未能|未做|未直接|未涉及|未接触|未负责|未策划|未开展|未实现|不含|不可声称|不能声称|非随机对照|非上线|非真实|未作归因|仅限|仅用|仅中文|no\s+\w+|without\s+\w+|did\s+not\s+\w+|cannot\s+claim|not\s+responsible\s+for)",
     re.IGNORECASE,
 )
 
-# 常见明确否定边界 -> 若原卡片明确声明“没有/未做”，则简历对应卡片块绝不可写入该声明
-_NEG_BOUNDARY_CONTRADICTIONS = [
-    (re.compile(r"没有英文教程|无英文教程|仅中文.*说明", re.IGNORECASE), re.compile(r"English\s+(?:tutorial|reproducibility\s+notes?|manual|guide)|英文教程|英文操作说明", re.IGNORECASE), "英文教程/英文操作说明"),
-    (re.compile(r"不能声称.*A/B|非随机对照", re.IGNORECASE), re.compile(r"(?<!非)A/B\s*(?:test|testing|实验|试验|测试)", re.IGNORECASE), "A/B实验"),
-    (re.compile(r"未(?:直接)?(?:与|向)?供应商沟通|无供应商沟通", re.IGNORECASE), re.compile(r"supplier\s+communication|供应商沟通", re.IGNORECASE), "供应商沟通"),
-    (re.compile(r"未独立讲解|未扫描文物|未修复", re.IGNORECASE), re.compile(r"独立讲解|三维扫描|文物修复|independently\s+(?:guided|restored|scanned)", re.IGNORECASE), "未授权文物操作"),
+# 双语概念对齐表（供卡片否定事实极性核验 & 关键证据锚点跨语种单位/语义核验复用，拒绝逐案硬编码正则堆砌）
+BILINGUAL_CONCEPT_LEXICON: list[tuple[str, list[str]]] = [
+    ("英文教程/英文操作说明", ["英文教程", "英文操作说明", "英文使用说明", "english tutorial", "english manual", "english guide", "english reproducibility note", "english user guide"]),
+    ("A/B实验", ["a/b实验", "a/b试验", "a/b测试", "a/b test", "a/b testing", "split test"]),
+    ("供应商沟通/谈判", ["供应商沟通", "供应商谈判", "supplier communication", "supplier negotiation", "vendor negotiation"]),
+    ("采购与定价决策", ["采购决策", "定价决策", "pricing decision", "procurement decision"]),
+    ("正式流程文档交付", ["正式流程文档", "sop文档交付", "标准流程手册", "formal process document", "official sop manual"]),
+    ("文物修复/三维扫描/独立讲解", ["文物修复", "三维扫描", "独立讲解", "artifact restoration", "3d scanning", "independently guided"]),
+    ("收费客户/企业客户", ["收费客户", "企业客户", "paid client", "enterprise client", "commercial client"]),
+    ("生产部署/CI流水线", ["生产部署", "生产ci部署", "上线网站", "production deployment", "production ci", "deployed to production"]),
+    ("第二轮测试/完成率提升", ["第二轮测试", "二轮测试", "完成率提升", "second-round test", "second round usability", "improved completion rate"]),
+    ("付费广告投放/活动预算", ["付费广告", "商业广告投放", "主导活动预算", "paid advertising", "ad spend", "managed event budget"]),
+    ("远程自动控制/产量提高", ["远程自动控制", "产量提高", "remote automatic control", "yield increase"]),
+    ("满意度调查", ["满意度调查", "satisfaction survey"]),
+    ("正式交通规划/改线", ["正式交通规划", "改变公交路线", "official transit planning", "rerouted bus"]),
 ]
+
+# 关键证据锚点中英单位/核心语义映射（用于校验锚点数字在同一卡片区块内的单位与语义匹配，拦截 "17条短视频" 冒充 "17项自动化检查"）
+ANCHOR_SEMANTIC_GROUPS: list[set[str]] = [
+    {"项", "检查", "测试", "自动化", "用例", "check", "checks", "test", "tests", "automated", "pytest", "case", "cases"},
+    {"次", "场", "开放日", "实验课", "实验", "活动", "session", "sessions", "open day", "open days", "lab", "labs", "event", "events", "time", "times"},
+    {"页", "说明", "文档", "手册", "指引", "page", "pages", "one-page", "1-page", "guide", "manual", "instruction", "instructions", "doc"},
+    {"条", "短视频", "视频", "评论", "记录", "明细", "读数", "异常", "short video", "videos", "video", "clip", "clips", "comment", "comments", "record", "records", "log", "logs", "reading", "readings"},
+    {"张", "海报", "数据表", "表", "poster", "posters", "table", "tables", "sheet", "sheets"},
+    {"台", "设备", "传感器", "device", "devices", "unit", "units", "sensor", "sensors"},
+    {"名", "人", "居民", "同学", "访客", "粉丝", "关注者", "用户", "resident", "residents", "student", "students", "user", "users", "tester", "testers", "visitor", "visitors", "follower", "followers", "participant", "participants"},
+    {"个", "处", "座", "街区", "佛龛", "缺口", "中心", "sku", "tract", "tracts", "block", "blocks", "neighborhood", "niche", "niches", "gap", "gaps", "center", "centers"},
+    {"单", "订单", "成交", "order", "orders", "deal", "deals"},
+    {"美元", "元", "$", "usd", "hk$", "gmv"},
+    {"份", "周报", "汇总", "问卷", "报告", "report", "reports", "summary", "summaries", "questionnaire", "questionnaires", "survey", "surveys"},
+    {"小时", "hour", "hours", "hr", "hrs"},
+]
+
+_CN_NUM_MAP = {"一": "1", "二": "2", "两": "2", "三": "3", "四": "4", "五": "5", "六": "6", "七": "7", "八": "8", "九": "9", "十": "10"}
+_EN_NUM_WORDS = {"1": "one", "2": "two", "3": "three", "4": "four", "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine", "10": "ten"}
+
+_LINE_NEGATION_GUARD_RE = re.compile(
+    r"(?:非随机|不作|未做|未曾|不含|没有|无|非|without|no\s+|not\s+|non-?random|did\s+not)",
+    re.IGNORECASE,
+)
+
+
+def _strip_negated_clauses(text: str) -> str:
+    """剥离原始卡片中的显式否定子句，确保『没有SQL / 未接触Docker』绝不成为硬技能白名单的正面证据！"""
+    kept: list[str] = []
+    for ln in str(text or "").splitlines():
+        for sent in re.split(r"[。；;！!]", ln):
+            for cl in re.split(r"[，,]", sent):
+                c_s = cl.strip()
+                if not c_s:
+                    continue
+                neg_m = _NEG_CLAUSE_RE.search(c_s)
+                if neg_m:
+                    before = c_s[:neg_m.start()].strip()
+                    if before:
+                        kept.append(before)
+                else:
+                    kept.append(c_s)
+    return "\n".join(kept)
+
+
+def extract_card_negative_boundaries(card: dict) -> list[dict]:
+    """
+    结构化提取单张事实卡的明确否定边界（带 card_id 与原文 quote 出处）：
+      1. 匹配双语概念词表中的明确否定声明；
+      2. 动态提取卡片中『没有X / 未做X / 未负责X / 无X』的具体中文核心名词短语（3–8 字），实现零堆砌泛化。
+    """
+    cid = str(card.get("meta", {}).get("id", "card"))
+    body = str(card.get("body", ""))
+    boundaries: list[dict] = []
+    seen_labels: set[str] = set()
+
+    for ln in body.splitlines():
+        for sent in re.split(r"[。；;！!]", ln):
+            s_clean = sent.strip().lstrip("-*• ").strip()
+            if not s_clean or not _NEG_BOUNDARY_LINE_RE.search(s_clean):
+                continue
+            for cl in re.split(r"[，,]", s_clean):
+                cl_s = cl.strip()
+                if not cl_s or not (_NEG_BOUNDARY_LINE_RE.search(cl_s) or _NEG_CLAUSE_RE.search(cl_s)):
+                    continue
+                cl_low = cl_s.lower()
+                # (1) 双语规范概念匹配
+                for label, phrases in BILINGUAL_CONCEPT_LEXICON:
+                    if any(p in cl_low for p in phrases) or (label == "A/B实验" and ("a/b" in cl_low or "非随机对照" in cl_low)):
+                        if label not in seen_labels:
+                            seen_labels.add(label)
+                            boundaries.append({
+                                "card_id": cid,
+                                "label": label,
+                                "forbidden_phrases": phrases,
+                                "quote": cl_s,
+                            })
+                # (2) 通用中文否定宾语动态抽取（如 "没有游戏赛事运营经历" -> 禁止声称 "游戏赛事运营"）
+                for m_dyn in re.finditer(
+                    r"(?:没有|未做|未曾|未负责|未开展|未策划|未实现|无|不含)\s*([\u4e00-\u9fffA-Za-z0-9/]{3,16})",
+                    cl_s,
+                ):
+                    raw_obj = m_dyn.group(1)
+                    for part in re.split(r"[、或和及/]", raw_obj):
+                        obj = re.sub(r"(?:经历|经验|实操|工作|能力|记录|部署|认证)$", "", part.strip())
+                        if len(obj) >= 3 and obj not in seen_labels:
+                            seen_labels.add(obj)
+                            boundaries.append({
+                                "card_id": cid,
+                                "label": obj,
+                                "forbidden_phrases": [obj.lower()],
+                                "quote": cl_s,
+                            })
+    return boundaries
 
 
 def _format_cards_as_truth_ledger(cards: list[dict]) -> str:
@@ -283,10 +387,31 @@ def verify_anti_hallucination(
     source_corpus = "\n".join(source_corpus_parts)
     shared_supp_text = "\n".join(shared_supplements)
 
-    # 2) 硬技能白名单覆盖全量事实库（避免因某张含 Python 的项目未入选而误杀技能栏）
+    # 2) 硬技能结构化正反事实源（严格过滤显式否定子句，杜绝『不会SQL / 没有Python』被当作正面技能白名单！）
     skill_cards = all_vault_cards if all_vault_cards else source_cards
+    edu_for_facts = [c for c in skill_cards if c.get("meta", {}).get("category") == "education"]
+    cand_skill_store = build_candidate_facts(edu_for_facts, all_cards=skill_cards).get("skill_facts", {})
+    positive_skill_parts = [
+        "\n".join([
+            str(c["meta"].get("title", "")),
+            " ".join(str(x) for x in (c["meta"].get("verified_skills") or [])),
+            _strip_negated_clauses(c.get("body", "")),
+        ])
+        for c in skill_cards
+    ]
+    source_lower = "\n".join(positive_skill_parts).lower()
     skill_corpus_parts = [_card_corpus_text(c) for c in skill_cards]
-    source_lower = "\n".join(skill_corpus_parts).lower()
+    card_neg_boundaries_map: dict[str, list[dict]] = {
+        str(c["meta"].get("id", "")): extract_card_negative_boundaries(c)
+        for c in source_cards
+        if c["meta"].get("id")
+    }
+    global_neg_boundaries: list[dict] = [
+        b
+        for c in skill_cards
+        if c.get("meta", {}).get("category") in ("domain_profile", "education")
+        for b in extract_card_negative_boundaries(c)
+    ]
 
     # 剔除 Markdown 溯源注释/链接干扰（含无协议前缀的 github.com/...）
     clean_body = re.sub(r"\[溯源:[^\]]+\]", "", resume_body)
@@ -420,15 +545,35 @@ def verify_anti_hallucination(
                 if msg not in hallucinated_claims:
                     hallucinated_claims.append(msg)
 
-            # (d) V2.3 明确否定边界违背拦截（若卡片原文明确写了“没有/未/不能声称...”，正文绝不可反向扩写）
-            for neg_pat, contra_pat, neg_label in _NEG_BOUNDARY_CONTRADICTIONS:
-                if neg_pat.search(line_corpus) and contra_pat.search(clean_ln):
-                    # 若正文该行本身也明确写了否定（如“非随机对照，不作A/B结论”），放行
-                    if not re.search(r"非随机|不作|未做|without|no\s+formal", clean_ln, re.IGNORECASE):
-                        msg = f"违背卡片否定边界(原卡明确无{neg_label})"
-                        if msg not in hallucinated_claims:
-                            hallucinated_claims.append(msg)
+            # (d) V3.0 结构化卡片否定事实极性核验（全局候选人否定边界 + 当前卡片局部否定边界，均保留 card_id 与原文出处）
+            local_neg_bounds = [
+                b for cid in valid_cids for b in card_neg_boundaries_map.get(cid, [])
+            ] if valid_cids else [
+                b for blist in card_neg_boundaries_map.values() for b in blist
+            ]
+            active_neg_bounds = global_neg_boundaries + local_neg_bounds
+            clean_ln_low = clean_ln.lower()
+            for nb in active_neg_bounds:
+                hit_phrase = any(
+                    (_term_in_text(fp, clean_ln_low) if re.fullmatch(r"[a-z0-9 /\-]+", fp) else (fp in clean_ln_low))
+                    for fp in nb["forbidden_phrases"]
+                )
+                if hit_phrase and not _LINE_NEGATION_GUARD_RE.search(clean_ln):
+                    msg = f"违背卡片否定边界([{nb['card_id']}] 原卡明确无「{nb['label']}」: {nb['quote']})"
+                    if msg not in hallucinated_claims:
+                        hallucinated_claims.append(msg)
         else:
+            # 个人简介/技能区同样核验全局候选人否定边界（如原库写明 "没有投资研究/没有游戏赛事运营经历"，简介绝不可吹嘘！）
+            clean_ln_low = clean_ln.lower()
+            for nb in global_neg_boundaries:
+                hit_phrase = any(
+                    (_term_in_text(fp, clean_ln_low) if re.fullmatch(r"[a-z0-9 /\-]+", fp) else (fp in clean_ln_low))
+                    for fp in nb["forbidden_phrases"]
+                )
+                if hit_phrase and not _LINE_NEGATION_GUARD_RE.search(clean_ln):
+                    msg = f"违背卡片否定边界([{nb['card_id']}] 原卡明确无「{nb['label']}」: {nb['quote']})"
+                    if msg not in hallucinated_claims:
+                        hallucinated_claims.append(msg)
             # 个人简介区同样拦截将“参与运营/协助”的某卡片夸大为“独立运营该业务”
             for own_m in OWNERSHIP_ESCALATION_RE.finditer(clean_ln):
                 window_after = clean_ln[own_m.start(): min(len(clean_ln), own_m.end() + 36)].lower()
@@ -450,20 +595,42 @@ def verify_anti_hallucination(
                             if msg not in hallucinated_claims:
                                 hallucinated_claims.append(msg)
 
-    # 2. 检测虚构硬技能（词典中出现在正文但未出现在全量事实库的技能词）
+    # 2. 检测虚构硬技能 & 违背负面/仅基础/冲突技能事实（杜绝『未接触SQL』成为SQL正面证据，或将『Excel仅基础筛选』吹成透视表/精通！）
+    non_neg_body_lines = [
+        ln for ln in clean_body.splitlines()
+        if ln.strip() and not _LINE_NEGATION_GUARD_RE.search(ln)
+    ]
+    body_pos_lower = "\n".join(non_neg_body_lines).lower()
     body_lower = clean_body.lower()
+
+    # 2a. 先核查结构化技能事实库中的 negative / basic_only / conflict 状态
+    for sk_key, sfact in cand_skill_store.items():
+        aliases = SKILL_ONTOLOGY.get(sk_key, {}).get("aliases") or [sk_key]
+        st = sfact.get("state")
+        quote0 = (sfact.get("evidence") or [{}])[0].get("quote", "")
+        if st == "negative":
+            if any(_term_in_text(al, body_pos_lower) for al in aliases):
+                hallucinated_skills.append(f"{sk_key}(原库明确不会:{quote0[:28]})")
+        elif st == "conflict":
+            if any(_term_in_text(al, body_pos_lower) for al in aliases):
+                hallucinated_claims.append(f"技能事实冲突待核实({sk_key})")
+        elif st == "basic_only":
+            # 若仅具备基础水平（如 Excel 仅基础筛选），正文严禁写精通/高级或被明确排除的子技能
+            if sk_key == "excel" and re.search(r"(?:精通|高级|熟练掌握|advanced|proficient\s+in)\s*excel", body_pos_lower, re.IGNORECASE):
+                hallucinated_claims.append(f"夸大基础技能(Excel原库仅限基础水平:{quote0[:28]})")
+
+    # 2b. 核查高风险硬技能词典（对比剥离否定子句后的正面事实源 source_lower）
     for skill in HARD_SKILL_LEXICON:
         sk_lower = skill.lower()
-        # 英文词用单词边界防止子串误伤（如 "Go" 误伤 "Google"）
         if re.fullmatch(r"[a-zA-Z0-9\+\-\.\/# ]+", skill):
             pattern = re.compile(rf"(?<![a-zA-Z0-9]){re.escape(sk_lower)}(?![a-zA-Z0-9])")
-            in_body = bool(pattern.search(body_lower))
+            in_body = bool(pattern.search(body_pos_lower))
             in_source = bool(pattern.search(source_lower))
         else:
-            in_body = sk_lower in body_lower
+            in_body = sk_lower in body_pos_lower
             in_source = sk_lower in source_lower
 
-        if in_body and not in_source:
+        if in_body and not in_source and skill not in hallucinated_skills:
             hallucinated_skills.append(skill)
 
     # 3. 检测未授权到岗/现居地/提前入职承诺（严防 V2 为了迎合 HR 批评擅自编造“现居深圳/随时到岗/每周3天/可提前入职”）
@@ -491,11 +658,11 @@ def verify_anti_hallucination(
             if msg not in hallucinated_claims:
                 hallucinated_claims.append(msg)
 
-    # 6. V2.3 英文简历全篇语言一致性校验（0 LLM 成本）：EN 简历正文剥离 [溯源: ...] 后绝不允许残留中文字符！
+    # 6. V3.0 英文简历 100% 单汉字级语言一致性校验（0 LLM 成本）：剥离 [溯源: ...] 后连单个残留汉字都绝不放行！
     if str(language).upper() == "EN":
-        cjk_leaks = re.findall(r"[\u4e00-\u9fff]{2,}", clean_body)
+        cjk_leaks = re.findall(r"[\u4e00-\u9fff]+", clean_body)
         if cjk_leaks:
-            sample = "、".join(dict.fromkeys(cjk_leaks[:4]))
+            sample = "、".join(dict.fromkeys(cjk_leaks[:5]))
             msg = f"中英混杂(英文简历正文残留中文:{sample})"
             if msg not in hallucinated_claims:
                 hallucinated_claims.append(msg)
@@ -570,25 +737,178 @@ def _find_missing_selected_cards(resume_body: str, selected_cards: list[dict]) -
     return missing
 
 
+def _normalize_cn_numerals_for_anchor(s: str) -> str:
+    out = str(s or "")
+    for cn, dg in _CN_NUM_MAP.items():
+        out = re.sub(rf"{cn}(?=[页次场项名人份张条台个处座单周天月])", dg, out)
+    return out
+
+
+def _extract_card_blocks(resume_body: str, source_cards: list[dict]) -> dict[str, str]:
+    """
+    将简历正文中的「实习 / 项目 / 实践经历」严格切分为 `card_id -> 该卡片专属正文区块` 映射，
+    绝不允许用 B 卡片里的数字去蒙混通过 A 卡片的关键证据检查！
+    """
+    before_skills = re.split(r"\n##\s*(?:技能|Skills|语言|兴趣)", resume_body, maxsplit=1, flags=re.IGNORECASE)[0]
+    exp_start = re.search(
+        r"(?:^|\n)##\s*(?:实习|项目|实践|工作|Experience|Internship|Projects)",
+        before_skills,
+        flags=re.IGNORECASE,
+    )
+    exp_part = before_skills[exp_start.start():] if exp_start else before_skills
+
+    # 先按条目切分原始块 (header_line, block_lines)
+    raw_entries: list[tuple[str, list[str]]] = []
+    cur_header = ""
+    cur_lines: list[str] = []
+    for raw_ln in exp_part.splitlines():
+        st_ln = raw_ln.strip()
+        if not st_ln:
+            continue
+        if re.match(r"^#{1,2}\s+", st_ln):
+            if cur_header or cur_lines:
+                raw_entries.append((cur_header, cur_lines))
+                cur_header, cur_lines = "", []
+            continue
+        is_bullet = bool(re.match(r"^[-*+]\s+", st_ln))
+        is_entry_header = (not is_bullet) and (st_ln.startswith("**") or bool(re.match(r"^#{3,4}\s+", st_ln)))
+        if is_entry_header:
+            if cur_header or cur_lines:
+                raw_entries.append((cur_header, cur_lines))
+            cur_header = st_ln
+            cur_lines = [st_ln]
+        else:
+            cur_lines.append(st_ln)
+    if cur_header or cur_lines:
+        raw_entries.append((cur_header, cur_lines))
+
+    blocks: dict[str, list[str]] = {}
+    exp_source_cards = [
+        c for c in source_cards
+        if c["meta"].get("category") not in ("education", "domain_profile", "interests")
+        and not str(c["meta"].get("id", "")).startswith("ephemeral_")
+    ]
+
+    for hdr, lines in raw_entries:
+        block_str = "\n".join(lines)
+        cids: list[str] = []
+        if hdr:
+            cids, _ = _match_header_card_ids(hdr, source_cards)
+        if not cids:
+            explicit_tags = re.findall(r"\[溯源:\s*([^\]]+)\]", block_str)
+            cids = [
+                cid for grp in explicit_tags
+                for cid in re.split(r"[,，、\s]+", grp.strip())
+                if cid
+            ]
+        # 兼容无 [溯源] 标签的纯英文翻译条目：用该卡片独有的英文品牌或 3 位以上非年份认证指标定位唯一归属卡片
+        if not cids and exp_source_cards:
+            blk_low = re.sub(r"(?<=\d),(?=\d{3}\b)", "", block_str.lower())
+            scored_matches: list[tuple[int, str]] = []
+            for c in exp_source_cards:
+                cid = str(c["meta"].get("id", ""))
+                m = c["meta"]
+                hits = 0
+                card_raw = f"{m.get('title', '')} {m.get('org', '')} {c.get('body', '')}"
+                for en_tok in set(re.findall(r"\b(?:MicaCV|Mica Space|TikTok|Bilibili|Xiaohongshu|Longmen|Luoyang|AlphaEarth|CSDI|Tabcut|IELTS|GEOG\d{4}|MCLP|Heads-up|Grottoes|Figma|pytest)\b", card_raw, re.IGNORECASE)):
+                    if en_tok.lower() in blk_low:
+                        hits += 2
+                for met in (m.get("verified_metrics") or []):
+                    for num_tok in re.findall(r"\d[\d,\.]{2,}", str(met)):
+                        clean_num = num_tok.replace(",", "")
+                        if len(clean_num) >= 3 and not (clean_num.isdigit() and 2018 <= int(clean_num) <= 2035):
+                            if clean_num in blk_low:
+                                hits += 3
+                if hits >= 3:
+                    scored_matches.append((hits, cid))
+            if scored_matches:
+                scored_matches.sort(reverse=True)
+                cids = [scored_matches[0][1]]
+
+        for cid in cids:
+            blocks.setdefault(cid, []).append(block_str)
+
+    return {cid: "\n".join(parts) for cid, parts in blocks.items()}
+
+
 def _anchor_present_in_text(anchor: str, text: str) -> bool:
-    """检查 JD 锁定的关键证据锚点是否出现在简历正文中（兼容千分位逗号、空格及 25.1万 <-> 251,000）。"""
-    a = anchor.strip()
-    if not a:
+    """
+    检查关键证据锚点是否携带兼容的【数值 + 单位/核心语义】出现在指定卡片文本块中：
+      - 兼容千分位逗号、空格、中文数字（一页 <-> 1页 <-> 1-page / one-page）及 25.1万 <-> 251,000 / 251k；
+      - 严禁仅凭裸数字放行（例如要求「17项自动化检查」时，出现「17条短视频」必须判定为 False！）。
+    """
+    a_raw = anchor.strip()
+    if not a_raw:
         return True
-    txt_compact = re.sub(r"[\s,，]", "", text).lower()
-    a_compact = re.sub(r"[\s,，]", "", a).lower()
+    if not text or not text.strip():
+        return False
+
+    a_norm = _normalize_cn_numerals_for_anchor(a_raw)
+    t_norm = _normalize_cn_numerals_for_anchor(text)
+
+    txt_compact = re.sub(r"[\s,，]", "", t_norm).lower()
+    a_compact = re.sub(r"[\s,，]", "", a_norm).lower()
     if a_compact in txt_compact:
         return True
-    # 若锚点含数字（如 "25.1 万" / "6 个佛龛" / "58 单"），允许匹配同数值核心（含英文 251k / 251,000 / 251000）
-    num_m = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", a)
-    if num_m:
-        num_plain = num_m.group().replace(",", "")
-        if re.search(rf"(?<!\d){re.escape(num_plain)}(?!\d)", txt_compact):
-            return True
-        if ("万" in a or "萬" in a) and num_plain.replace(".", "", 1).isdigit():
+
+    num_m = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", a_norm)
+    if not num_m:
+        # 纯语义短语锚点（如 "访客反馈"、"串口日志"）：检查核心词或对应双语语义组同现
+        matched_groups = [
+            grp for grp in ANCHOR_SEMANTIC_GROUPS
+            if any(tok in a_norm.lower() for tok in grp if len(tok) >= 2)
+        ]
+        if matched_groups:
+            t_low = t_norm.lower()
+            return all(any(tok in t_low for tok in grp) for grp in matched_groups)
+        zh_words = re.findall(r"[\u4e00-\u9fff]{2,}", a_norm)
+        if zh_words:
+            return all(w in t_norm for w in zh_words)
+        return False
+
+    num_plain = num_m.group().replace(",", "")
+    has_wan = ("万" in a_norm or "萬" in a_norm)
+    qual = (a_norm[:num_m.start()] + a_norm[num_m.end():]).replace("万", "").replace("萬", "").strip()
+    qual_low = qual.lower()
+
+    expected_groups = [
+        grp for grp in ANCHOR_SEMANTIC_GROUPS
+        if any(tok in qual_low for tok in grp)
+    ] if qual_low else []
+
+    for raw_ln in t_norm.splitlines():
+        ln_no_comma = re.sub(r"(?<=\d),(?=\d{3}\b)", "", raw_ln.lower())
+        num_hit = False
+        if has_wan and num_plain.replace(".", "", 1).isdigit():
             raw_val = int(round(float(num_plain) * 10000))
-            if str(raw_val) in txt_compact or f"{int(round(raw_val / 1000))}k" in txt_compact:
+            k_val = f"{int(round(raw_val / 1000))}k"
+            if (
+                re.search(rf"(?<!\d){re.escape(num_plain)}\s*[万萬]", ln_no_comma)
+                or re.search(rf"(?<!\d){re.escape(str(raw_val))}(?!\d)", ln_no_comma)
+                or re.search(rf"(?<!\d){re.escape(k_val)}\b", ln_no_comma)
+            ):
+                num_hit = True
+        else:
+            if re.search(rf"(?<!\d){re.escape(num_plain)}(?!\d)", ln_no_comma):
+                num_hit = True
+            elif num_plain in _EN_NUM_WORDS and re.search(rf"\b{_EN_NUM_WORDS[num_plain]}\b", ln_no_comma):
+                num_hit = True
+
+        if not num_hit:
+            continue
+
+        if not qual_low:
+            return True
+
+        if expected_groups:
+            if all(any((_term_in_text(tok, ln_no_comma) if re.fullmatch(r"[a-z0-9 \-]+", tok) else (tok in ln_no_comma)) for tok in grp) for grp in expected_groups):
                 return True
+        else:
+            # 未落入预置语义组的稀有单位/名词：要求至少一个 2 字中文词或 3 字母英文词同现
+            q_tokens = re.findall(r"[\u4e00-\u9fff]{2,}|[a-z]{3,}", qual_low)
+            if q_tokens and any(qt in ln_no_comma for qt in q_tokens):
+                return True
+
     return False
 
 
@@ -598,34 +918,81 @@ def _find_missing_key_evidence(
     source_cards: list[dict],
 ) -> list[dict]:
     """
-    V2.1「JD 锁定关键证据硬门控」（0 LLM 成本）：
-    仅检查 `deep`（核心重点写透）经历的 `must_include_anchors`，且仅对**真实存在于该卡片原始事实库中**的锚点生效，
-    确保模型在压缩一页纸时绝不把最能回答“为什么招你”的硬核业务结果给删掉！
+    V3.0「按卡片归属 + 数值单位语义绑定」关键证据硬门控（0 LLM 成本）：
+      1. 同时检查 `deep` 与 `concise` 所有带 `must_include_anchors` 的入选卡片（彻底消除 concise 卡锚点跳过漏洞）；
+      2. 严格限定在**该卡片自身的正文区块 (`card_blocks[cid]`)** 内核验，绝不允许 B 卡数字抵充 A 卡锚点；
+      3. 仅对真实存在于该卡片原始事实库中的锚点生效，防止 selector 自造假锚点。
     """
     if not evidence_matrix:
         return []
     card_map = {str(c["meta"].get("id", "")): _card_corpus_text(c) for c in source_cards}
+    card_blocks = _extract_card_blocks(resume_body, source_cards)
     missing: list[dict] = []
     for em in evidence_matrix:
-        if em.get("depth_budget") != "deep":
-            continue
         cid = str(em.get("id", ""))
         c_corpus = card_map.get(cid, "")
         if not c_corpus:
             continue
         anchors = [str(a).strip() for a in (em.get("must_include_anchors") or []) if str(a).strip()]
+        if not anchors:
+            continue
+        target_block = card_blocks.get(cid, "")
         for a in anchors:
-            # 只有真实存在于原卡片中的锚点才作为硬门槛，防止 selector 自己脑补锚点
             if not _anchor_present_in_text(a, c_corpus):
                 continue
-            if not _anchor_present_in_text(a, resume_body):
+            if not _anchor_present_in_text(a, target_block):
                 missing.append({
                     "id": cid,
                     "title": em.get("title", cid),
+                    "depth_budget": em.get("depth_budget", "concise"),
                     "anchor": a,
                     "evidence": em.get("must_include_evidence", ""),
                 })
     return missing
+
+
+def verify_resume_integrity(
+    resume_md: str,
+    source_cards: list[dict],
+    selected_cards: list[dict] | None = None,
+    evidence_matrix: list[dict] | None = None,
+    all_vault_cards: list[dict] | None = None,
+    language: str = "ZH",
+) -> dict:
+    """
+    V3.0 全链路统一完整性硬门控（贯穿 V1 初稿、V2 精修、用户实时编辑与最终 PDF 导出）：
+      - 反幻觉校验（数字归属、正反技能事实、未授权承诺、无依据兴趣/热词、单字级英文一致性、结构化否定边界）
+      - 入选经历卡片 100% 落入经历区校验
+      - JD 锁定关键证据锚点（含 deep 与 concise，严格绑定同一事实卡 + 单位语义）校验
+    """
+    audit = dict(verify_anti_hallucination(
+        resume_md,
+        source_cards,
+        all_vault_cards=all_vault_cards,
+        language=language,
+    ))
+    resume_body, _ = _split_resume_and_advisor_notes(resume_md)
+    if selected_cards is not None:
+        req_cards = [
+            c for c in selected_cards
+            if c["meta"].get("category") not in {"education", "domain_profile", "interests"}
+            and not str(c["meta"].get("id", "")).startswith("ephemeral_")
+        ]
+    else:
+        req_cards = [
+            c for c in source_cards
+            if c["meta"].get("category") not in {"education", "domain_profile", "interests"}
+            and not str(c["meta"].get("id", "")).startswith("ephemeral_")
+        ]
+    missing_cards = _find_missing_selected_cards(resume_body, req_cards) if req_cards else []
+    missing_ev = _find_missing_key_evidence(resume_body, evidence_matrix, source_cards)
+    audit["missing_selected_cards"] = [c["meta"].get("id", "") for c in missing_cards]
+    audit["missing_selected_card_titles"] = [c["meta"].get("title", c["meta"].get("id", "")) for c in missing_cards]
+    audit["missing_key_evidence"] = missing_ev
+    audit["integrity_pass"] = bool(
+        audit["zero_hallucination_pass"] and not missing_cards and not missing_ev
+    )
+    return audit
 
 
 def _auto_repair_hard_hallucinations(
@@ -721,7 +1088,11 @@ def _auto_repair_hard_hallucinations(
 
     cur_guard = dict(cur_guard)
     cur_guard["missing_selected_cards"] = [c["meta"].get("id", "") for c in cur_missing]
+    cur_guard["missing_selected_card_titles"] = [c["meta"].get("title", c["meta"].get("id", "")) for c in cur_missing]
     cur_guard["missing_key_evidence"] = cur_missing_ev
+    cur_guard["integrity_pass"] = bool(
+        cur_guard["zero_hallucination_pass"] and not cur_missing and not cur_missing_ev
+    )
     return cur_body, cur_guard, repair_stats
 
 
@@ -760,7 +1131,7 @@ def _format_evidence_matrix_block(
             ev = (em.get("must_include_evidence") or "").strip()
             anchors = [str(a).strip() for a in (em.get("must_include_anchors") or []) if str(a).strip()]
             ev_part = f"；必写核心证据：{ev}" if ev else ""
-            anc_part = f"；【硬性必保事实锚点，绝不可删】：{', '.join(anchors)}" if (anchors and em.get("depth_budget") == "deep") else ""
+            anc_part = f"；【硬性必保事实锚点，绝不可删】：{', '.join(anchors)}" if anchors else ""
             lines.append(
                 f"  {idx}. [{em.get('id', '')}] {em.get('title', '')} | {budget_label} | 证明能力：{reqs}{ev_part}{anc_part}"
             )
@@ -833,9 +1204,10 @@ def tailor_resume_md(
         if language.upper() == "ZH"
         else (
             "CRITICAL ENGLISH-ONLY REQUIREMENT: Write the ENTIRE resume body in crisp, idiomatic, ATS-friendly **English** "
-            "(Google XYZ style). You MUST translate ALL Chinese university names, organization names, degree titles, project titles, "
-            "role titles, bullet points, and skills from the Truth Ledger into accurate English. "
-            "**ZERO Chinese characters are permitted anywhere in the resume body outside `[溯源: ...]` tags!** "
+            "(Google XYZ style). You MUST translate ALL Chinese university names, organization names, single-character suffixes "
+            "(e.g., 模拟高校甲/乙/丙 -> Simulated University A/B/C; 模拟文创空间乙 -> Simulated Cultural Space B), degree titles, "
+            "project titles, role titles, units (年/月/次/项/页/条), bullet points, and skills from the Truth Ledger into accurate English. "
+            "**Even a SINGLE Chinese character (e.g. 甲, 乙, 年, 次, 页) is strictly forbidden anywhere in the resume body outside `[溯源: ...]` tags!** "
             "Use exact English headings: `## Profile`, `## Education`, `## Internship Experience`, `## Projects & Practice`, `## Skills`, "
             "and `## 🧭 MicaCV Advisor Notes` for the bottom advisor section."
         )
@@ -912,11 +1284,16 @@ def tailor_resume_md(
     )
     stats = {k: v for k, v in res.items() if k != "text"}
     body_md, notes_md = _split_resume_and_advisor_notes(res["text"])
-    guardrail = verify_anti_hallucination(body_md, all_source_cards, all_vault_cards=eff_vault_cards, language=language)
-    missing_selected = _find_missing_selected_cards(body_md, selected_cards)
-    missing_key_ev = _find_missing_key_evidence(body_md, evidence_matrix, all_source_cards)
+    guardrail = verify_resume_integrity(
+        body_md,
+        all_source_cards,
+        selected_cards=selected_cards,
+        evidence_matrix=evidence_matrix,
+        all_vault_cards=eff_vault_cards,
+        language=language,
+    )
     repair_stats: list[dict] = []
-    if (not guardrail["zero_hallucination_pass"]) or missing_selected or missing_key_ev:
+    if not guardrail["integrity_pass"]:
         body_md, guardrail, repair_stats = _auto_repair_hard_hallucinations(
             body_md,
             guardrail,
@@ -928,10 +1305,6 @@ def tailor_resume_md(
             required_selected_cards=selected_cards,
             evidence_matrix=evidence_matrix,
         )
-    else:
-        guardrail = dict(guardrail)
-        guardrail["missing_selected_cards"] = []
-        guardrail["missing_key_evidence"] = []
     full_md = f"{body_md.strip()}\n\n{notes_md}".strip() if notes_md else body_md.strip()
     stats = _merge_llm_stats(stats, repair_stats)
 
@@ -956,30 +1329,40 @@ def refine_resume_with_critique(
     language: str = "ZH",
     provider: str = "deepseek",
     all_vault_cards: list[dict] | None = None,
+    evidence_matrix: list[dict] | None = None,
+    selected_cards: list[dict] | None = None,
 ) -> dict:
     """
     有界 1 轮精修（Bounded Self-Refinement, max_rounds=1）：
-    仅按用户勾选批准的毒舌建议定向修订 V1 初稿，严防裁判把模型逼出幻觉，
-    修订后立即复跑 0 LLM 成本确定性反幻觉 Diff 校验。
+    仅按用户勾选批准的毒舌建议定向修订 V1 初稿，严防裁判把模型逼出幻觉或误删关键证据锚点，
+    修订后立即执行与初稿完全一致的 `verify_resume_integrity` 完整性校验。
     """
     truth_ledger = _format_cards_as_truth_ledger(source_cards)
+    evidence_block = _format_evidence_matrix_block(None, evidence_matrix)
     fixes_text = "\n".join(
         f"- 硬伤：{item['issue']}\n  批准改法：{item['fix']}"
         for item in approved_fixes
     )
-    lang_note = "使用简洁专业的中文输出" if language.upper() == "ZH" else "Output in crisp, ATS-friendly English"
+    lang_note = (
+        "使用简洁专业的中文输出"
+        if language.upper() == "ZH"
+        else "Output 100% crisp, ATS-friendly English with ZERO Chinese characters (even single chars like 甲/乙/年/次) outside `[溯源: ...]` tags"
+    )
 
     prompt = f"""你是 MicaCV 零幻觉定向精修引擎。请严格基于下方【用户批准采纳的修订意见】，对【V1 简历正文】进行**唯一 1 轮精准优化**，输出改进后的纯净 Markdown 简历正文（不要输出顾问批注区，不要输出额外解释）。
 
-【绝对反幻觉与版式红线 — 防止被毒舌建议逼出造假或破坏版式！】
+【绝对反幻觉、锁证据与版式红线 — 防止被毒舌建议逼出造假或误删核心证据！】
 1. **绝不因裁判催促“缺数据”而编造任何事实库里不存在的数字、百分比、用户量或时间！** 如果某条建议希望补充数字但下方【唯一事实库】里没有对应数据，请改为强化痛点、方案取舍与业务迁移逻辑的清晰度，严禁虚构数字！
-2. **绝不塞入事实库里不存在的硬技术栈/工具词，也绝不编造「可提前至某年入职」「可接受提前转正」等事实库未明确授权的入职/学籍承诺！**
-3. **严禁破坏简历黄金模块顺序、一页纸上限与防短尾行纪律**：
+2. **绝不塞入事实库里不存在或明确声明不会的硬技术栈/工具词，也绝不编造「可提前至某年入职」「可接受提前转正」等事实库未明确授权的入职/学籍承诺！**
+3. **严禁删除任何已入选经历或下方锁定的【硬性必保事实锚点】！** 压缩句长时只删冗余虚词，必须完整保留各经历的核心量化证据锚点与 `[溯源: ...]` 标签。
+4. **严禁破坏简历黄金模块顺序、一页纸上限与防短尾行纪律**：
    - 必须保持 `个人简介 → 教育背景 → 实习/项目/实践经历 → 技能` 的固定顺序，**整份简历必须严格落在一页 A4 内（绝不超页！）**；
    - **`## 个人简介` / `## Profile` 必须保持为 1 段 70–95 中文字（严格 2 行内）的连贯纯文本短段落，严禁拆成多个 `- ` 分点或加粗小标题！**
    - **严禁出现「预计」「中外合作」「观摩」「网页版」及 `[待补充]` 占位符**，也绝不写“本人非XX专业”类自贬声明；
    - **「最后一行必须超过 8 个字」**：每条 Bullet 换行后末尾一行必须 > 8 个中文字（单行 20–43 字，双行 55–88 字），若冒出 1–8 个字必须删去虚词压缩回上一行！
-4. 每段标题与下方 `- ` 列表之间保留空行，保留原有的 `[溯源: ...]` 标签，{lang_note}。
+5. 每段标题与下方 `- ` 列表之间保留空行，保留原有的 `[溯源: ...]` 标签，{lang_note}。
+
+{evidence_block}
 
 【用户批准采纳的修订意见】
 {fixes_text}
@@ -995,20 +1378,34 @@ def refine_resume_with_critique(
 """
     res = call_llm(
         prompt=prompt,
-        system_prompt="你是严谨的零幻觉简历精修专家，只按用户批准的意见优化表达与聚焦度，绝不被压力逼出编造数字或技能。",
+        system_prompt="你是严谨的零幻觉简历精修专家，只按用户批准的意见优化表达与聚焦度，绝不编造数字或丢弃已锁定关键证据。",
         provider=provider,
         temperature=0.2,
     )
     refined_body = _split_resume_and_advisor_notes(res["text"])[0]
-    guardrail = verify_anti_hallucination(refined_body, source_cards, all_vault_cards=all_vault_cards, language=language)
-    req_exp_cards = [
-        c for c in source_cards
-        if c["meta"].get("category") not in {"education", "domain_profile", "interests"}
-        and not str(c["meta"].get("id", "")).startswith("ephemeral_")
-    ]
-    missing_selected = _find_missing_selected_cards(refined_body, req_exp_cards)
+    req_exp_cards = (
+        [
+            c for c in selected_cards
+            if c["meta"].get("category") not in {"education", "domain_profile", "interests"}
+            and not str(c["meta"].get("id", "")).startswith("ephemeral_")
+        ]
+        if selected_cards is not None
+        else [
+            c for c in source_cards
+            if c["meta"].get("category") not in {"education", "domain_profile", "interests"}
+            and not str(c["meta"].get("id", "")).startswith("ephemeral_")
+        ]
+    )
+    guardrail = verify_resume_integrity(
+        refined_body,
+        source_cards,
+        selected_cards=req_exp_cards,
+        evidence_matrix=evidence_matrix,
+        all_vault_cards=all_vault_cards,
+        language=language,
+    )
     repair_stats: list[dict] = []
-    if (not guardrail["zero_hallucination_pass"]) or missing_selected:
+    if not guardrail["integrity_pass"]:
         refined_body, guardrail, repair_stats = _auto_repair_hard_hallucinations(
             refined_body,
             guardrail,
@@ -1018,10 +1415,8 @@ def refine_resume_with_critique(
             all_vault_cards=all_vault_cards,
             max_rounds=2,
             required_selected_cards=req_exp_cards,
+            evidence_matrix=evidence_matrix,
         )
-    else:
-        guardrail = dict(guardrail)
-        guardrail["missing_selected_cards"] = []
     stats = _merge_llm_stats({k: v for k, v in res.items() if k != "text"}, repair_stats)
     return {
         "refined_body_md": refined_body,
