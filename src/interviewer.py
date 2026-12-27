@@ -263,15 +263,63 @@ def check_jd_eligibility(
             warnings.append({
                 "type": "duration",
                 "severity": "high",
+                "status": "fail",
                 "title": "可实习时长低于 JD 硬性要求",
                 "detail": f"JD 要求至少连续实习 {req_m} 个月，你的个人资料当前填写为「{dur_str}」，请核实能否满足出勤时长。",
             })
 
-    # 5. 硬性语言门槛核验（繁/简/英硬性粤语等小语种要求，严格排除“优先/加分/非硬性/optional/not required”）
-    cand_lang_corpus = "\n".join(
-        [edu_text, str(prof.get("languages") or ""), str(prof.get("interests") or "")]
-        + [str(c.get("body", "")) for c in (all_cards or [])]
-    )
+    # 4b. 每周出勤天数硬门槛核验（如候选人每周最多3天 vs JD要求每周4天/5天/five days weekly）
+    days_str = str(prof.get("days_per_week") or "")
+    req_days_list: list[int] = []
+    # 中文：每周4天 / 每周至少4天 / 每周4-5天 / 4天/周 / 每週4天
+    for dm in re.finditer(
+        r"(?:每[周週](?:至少|不少于|出勤|到岗|需|须)?\s*(\d+)(?:\s*[-–—至到]\s*\d+)?\s*天|"
+        r"(?:至少|不少于)?\s*(\d+)\s*天\s*/\s*[周週])",
+        jd,
+    ):
+        raw_d = dm.group(1) or dm.group(2)
+        if raw_d:
+            val = int(raw_d)
+            if 1 <= val <= 7:
+                req_days_list.append(val)
+    # 英文：4 days/week, 4+ days/week, at least 4 days per week, five days weekly, five days a week
+    for edm in re.finditer(
+        r"(?:at\s+least\s+|minimum\s+)?(\d+|one|two|three|four|five|six|seven)\+?\s*days?\s*(?:/|\s*per\s+|\s*a\s+)?week(?:ly)?\b",
+        jd,
+        re.IGNORECASE,
+    ):
+        raw_tok = edm.group(1).lower()
+        val = int(raw_tok) if raw_tok.isdigit() else _EN_NUM_WORDS.get(raw_tok, 0)
+        if 1 <= val <= 7:
+            req_days_list.append(val)
+
+    if req_days_list and days_str:
+        req_d = max(req_days_list)
+        cand_ds = [int(x) for x in re.findall(r"\d+", days_str)]
+        if cand_ds and max(cand_ds) < req_d:
+            warnings.append({
+                "type": "days_per_week",
+                "severity": "high",
+                "status": "fail",
+                "title": "每周可出勤天数低于 JD 要求",
+                "detail": f"JD 要求每周至少出勤 {req_d} 天，你的个人资料当前填写为「{days_str}」，不满足出勤天数要求。",
+            })
+
+    # 5. 硬性语言门槛核验（繁/简/英硬性粤语等小语种要求）：
+    #    - 仅读取语言能力记录（绝不把 interests 里的“喜欢粤语歌曲”误判为流利粤语！）；
+    #    - 明确区分：明确流利/母语（PASS） vs 不会/初级/基础（FAIL） vs 未知/未提供（NEEDS_CONFIRMATION）。
+    lang_profile_lines: list[str] = []
+    if prof.get("languages"):
+        lang_profile_lines.append(str(prof.get("languages")))
+    for c in (all_cards or []) + (education_cards or []):
+        for ln in str(c.get("body", "")).splitlines():
+            if re.search(r"语言|語言|雅思|IELTS|CET|TOEFL|粤语|粵語|Cantonese|日语|日語|Japanese|韩语|韓語|Korean|普通话|普通話|Mandarin|英语|英語|English", ln, re.IGNORECASE):
+                # 排除纯兴趣爱好/娱乐描述行（如“喜欢听粤语歌曲”“爱看日剧”）
+                if re.search(r"兴趣|愛好|爱好|喜欢听|喜歡聽|歌曲|电影|電影|追剧|动漫", ln):
+                    continue
+                lang_profile_lines.append(ln)
+    cand_lang_corpus = "\n".join(lang_profile_lines)
+
     lang_checks = [
         ("粤语", r"(?:粤语|粵語|广东话|廣東話|Cantonese)"),
         ("日语", r"(?:日语|日語|Japanese|JLPT\s*N[12])"),
@@ -282,12 +330,18 @@ def check_jd_eligibility(
         re.IGNORECASE,
     )
     hard_lang_trigger_re = re.compile(
-        r"必须|必須|要求|需|須|不能替代|不可替代|限|fluent\s+\w+\s+required|must\s+(?:speak|be\s+fluent)",
+        r"必须|必須|必需|要求|需|須|不能替代|不可替代|限|mandatory|required|must\s+(?:speak|be\s+fluent)",
         re.IGNORECASE,
     )
+    fluent_req_re = re.compile(r"流利|熟练|熟練|母语|母語|精通|fluent|native|proficient", re.IGNORECASE)
+    cand_fluent_re = re.compile(r"流利|母语|母語|熟练|熟練|精通|工作语言|工作語言|fluent|native|proficient|bilingual", re.IGNORECASE)
+    cand_fail_re = re.compile(r"不会|不會|不懂|无|無|初级|初級|入门|入門|基础|基礎|略懂|有限|basic|beginner|elementary|limited|none|cannot", re.IGNORECASE)
+    cand_unknown_re = re.compile(r"未知|未提供|未确认|未確認|待确认|待確認|unknown|unconfirmed|not\s+provided", re.IGNORECASE)
+
     for lang_label, lang_pat in lang_checks:
-        clauses = re.split(r"[。；;\n]", jd)
+        clauses = re.split(r"[。；;\n]|(?<!\d)\.(?!\d)", jd)
         hard_required = False
+        needs_fluent = False
         for clause in clauses:
             if not re.search(lang_pat, clause, re.IGNORECASE):
                 continue
@@ -295,17 +349,50 @@ def check_jd_eligibility(
                 continue
             if hard_lang_trigger_re.search(clause):
                 hard_required = True
+                if fluent_req_re.search(clause):
+                    needs_fluent = True
                 break
         if hard_required:
-            # 若候选人语料明确写“不会XX”或完全未提及掌握该语言，触发预警
-            explicit_no = bool(re.search(rf"(?:不会|不會|不懂|无|無).{{0,4}}{lang_pat}", cand_lang_corpus, re.IGNORECASE))
-            has_lang = (not explicit_no) and bool(re.search(lang_pat, cand_lang_corpus, re.IGNORECASE))
-            if not has_lang:
+            # 在候选人语言能力记录中定位包含该语言的分句进行精细判定
+            lang_segments = [
+                seg.strip()
+                for seg in re.split(r"[。；;、,\n]", cand_lang_corpus)
+                if re.search(lang_pat, seg, re.IGNORECASE)
+            ]
+            if not lang_segments:
                 warnings.append({
                     "type": "language",
                     "severity": "high",
-                    "title": f"硬性语言门槛预警（要求{lang_label}）",
-                    "detail": f"JD 明确要求具备硬性{lang_label}能力，但你的个人资料与事实库中未检测到{lang_label}掌握记录，建议先核实是否硬性要求。",
+                    "status": "needs_confirmation",
+                    "title": f"语言门槛待确认（要求{'流利' if needs_fluent else ''}{lang_label}）",
+                    "detail": f"JD 明确要求硬性{'流利' if needs_fluent else ''}{lang_label}能力，但你的个人资料与事实库中未提供{lang_label}水平信息，请先人工确认（不可自动放行）。",
+                })
+                continue
+
+            seg_text = "；".join(lang_segments)
+            if cand_fail_re.search(seg_text):
+                warnings.append({
+                    "type": "language",
+                    "severity": "high",
+                    "status": "fail",
+                    "title": f"硬性语言门槛不满足（要求{'流利' if needs_fluent else ''}{lang_label}）",
+                    "detail": f"JD 明确要求{'流利' if needs_fluent else ''}{lang_label}，而候选人资料记录为「{seg_text[:40]}」，不符合硬性语言要求。",
+                })
+            elif cand_unknown_re.search(seg_text):
+                warnings.append({
+                    "type": "language",
+                    "severity": "high",
+                    "status": "needs_confirmation",
+                    "title": f"语言水平未知需确认（要求{'流利' if needs_fluent else ''}{lang_label}）",
+                    "detail": f"JD 明确要求{'流利' if needs_fluent else ''}{lang_label}，但候选人资料显示该语言水平未知（{seg_text[:40]}），需先确认后方可投递。",
+                })
+            elif needs_fluent and not cand_fluent_re.search(seg_text):
+                warnings.append({
+                    "type": "language",
+                    "severity": "high",
+                    "status": "needs_confirmation",
+                    "title": f"语言熟练度待确认（要求流利{lang_label}）",
+                    "detail": f"JD 明确要求流利{lang_label}，候选人资料虽提及{lang_label}（{seg_text[:40]}）但未确认达到流利/母语水平，建议人工确认。",
                 })
 
     return warnings

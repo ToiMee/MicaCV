@@ -23,6 +23,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import yaml
 
+from src.eligibility import evaluate_jd_eligibility_structured
 from src.evaluator import critique_resume, pairwise_ab_eval
 from src.ingest import load_resume_text, merge_into_existing_card, parse_and_merge_resume_to_vault
 from src.interviewer import (
@@ -580,7 +581,7 @@ def _save_vault_profile(
 
 SESSION_PERSIST_KEYS = [
     "flow_stage", "job_id", "company_name", "source_url", "platform",
-    "target_lang", "job_type", "jd_text", "user_focus", "jd_profile", "intel_result",
+    "target_lang", "job_type", "jd_text", "user_focus", "jd_profile", "intel_result", "eligibility_result",
     "selection_result", "selection_model", "selected_ids", "user_interests", "gap_questions",
     "gap_answers", "ephemeral_gap_notes", "gap_model", "tailor_result", "edited_resume_md",
     "v1_resume_md", "v2_resume_md", "active_resume_ver", "refine_done",
@@ -721,7 +722,25 @@ def _worker_stage0(
     sel_model = sel_stats["model"] + (" (容灾)" if sel_stats.get("fallback_used") else "")
     selected_ids = [c["id"] for c in sel_res["candidates"] if c["selected"]]
 
-    job["logs"].append("03 · 正在对照三支柱 Profile 识别事实缺口，生成针对性采访问题...")
+    job["logs"].append("03 · 正在执行结构化资格硬门槛核验（AND/OR + PASS/FAIL/待确认）并生成缺口采访问题...")
+    _edu_cards_s0 = [c for c in cards if c["meta"].get("category") == "education"]
+    _vp_s0 = _load_vault_profile(vault_dir)
+    try:
+        elig_res, _, _ = evaluate_jd_eligibility_structured(
+            jd_text=jd_text,
+            education_cards=_edu_cards_s0,
+            user_profile=_vp_s0,
+            all_cards=cards,
+            provider="deepseek",
+        )
+    except Exception:
+        _fb_warns = check_jd_eligibility(jd_text, _edu_cards_s0, _vp_s0, all_cards=cards)
+        elig_res = {
+            "verdict": "FAIL" if any(w.get("status") != "needs_confirmation" for w in _fb_warns) else ("NEEDS_CONFIRMATION" if _fb_warns else "PASS"),
+            "failed_clauses": [w for w in _fb_warns if w.get("status") != "needs_confirmation"],
+            "needs_confirmation_clauses": [w for w in _fb_warns if w.get("status") == "needs_confirmation"],
+            "warnings": _fb_warns,
+        }
     cmap = {c["meta"]["id"]: c for c in cards}
     init_cards = [cmap[cid] for cid in selected_ids if cid in cmap]
     if not init_cards:
@@ -754,6 +773,7 @@ def _worker_stage0(
         "company_name": comp_name,
         "jd_text": jd_text,
         "intel_result": intel_res,
+        "eligibility_result": elig_res,
         "jd_profile": intel_res["plan"],
         "selection_result": sel_res,
         "selection_model": sel_model,
@@ -1170,6 +1190,7 @@ def _init_state():
         "user_focus": "",
         "jd_profile": {},
         "intel_result": None,
+        "eligibility_result": None,
         "selection_result": None,
         "selection_model": "",
         "selected_ids": [],
@@ -1586,13 +1607,24 @@ if st.session_state["view_mode"] == "agent":
                 st.caption("已按「1. 正式实习 / 2. 项目与科研 / 3. 个人实践经历」三类清晰分层（默认保底留 2 段实习 + 高相关项目与实践共 6 条，可自由增删）。")
 
                 # 0 成本投前硬门槛预检（届别 / 学历 / 最短实习时长），花钱生成前提前告警！
-                _edu_cards_pre = [c for c in cards if c["meta"].get("category") == "education"]
-                _elig_warns = check_jd_eligibility(
-                    st.session_state["jd_text"], _edu_cards_pre, user_profile, all_cards=cards
-                )
-                if _elig_warns:
-                    warn_lines = [f"- **{w['title']}**：{w['detail']}" for w in _elig_warns]
-                    st.warning("⚠️ **岗位硬门槛预检预警（生成简历前建议先确认资格）**\n\n" + "\n".join(warn_lines))
+                _elig_struct = st.session_state.get("eligibility_result")
+                if isinstance(_elig_struct, dict) and _elig_struct.get("verdict"):
+                    _v = _elig_struct["verdict"]
+                    if _v == "FAIL":
+                        _fl = [f"- **{w['title']}**：{w['detail']}" for w in (_elig_struct.get("failed_clauses") or [])]
+                        _cl = [f"- *[待确认]* **{w['title']}**：{w['detail']}" for w in (_elig_struct.get("needs_confirmation_clauses") or [])]
+                        st.error("🚫 **岗位硬门槛不满足（FAIL — 建议先核实资格再决定是否生成）**\n\n" + "\n".join(_fl + _cl))
+                    elif _v == "NEEDS_CONFIRMATION":
+                        _cl = [f"- **{w['title']}**：{w['detail']}" for w in (_elig_struct.get("needs_confirmation_clauses") or [])]
+                        st.warning("⚠️ **部分硬门槛信息未知，需人工确认（NEEDS_CONFIRMATION）**\n\n" + "\n".join(_cl))
+                else:
+                    _edu_cards_pre = [c for c in cards if c["meta"].get("category") == "education"]
+                    _elig_warns = check_jd_eligibility(
+                        st.session_state["jd_text"], _edu_cards_pre, user_profile, all_cards=cards
+                    )
+                    if _elig_warns:
+                        warn_lines = [f"- **{w['title']}**：{w['detail']}" for w in _elig_warns]
+                        st.warning("⚠️ **岗位硬门槛预检预警（生成简历前建议先确认资格）**\n\n" + "\n".join(warn_lines))
 
                 col_sel, col_gap = st.columns([1.28, 1], gap="large")
                 with col_sel:

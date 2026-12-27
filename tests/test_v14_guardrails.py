@@ -722,6 +722,140 @@ def test_v21_en_translated_card_not_false_missing_and_key_evidence_gate():
     print("PASS: V2.1 #4 EN translated card matching & JD-locked key-evidence hard gate")
 
 
+def test_v211_weekly_days_per_week_caught():
+    edu = [{"meta": {"title": "深圳某大学 本科", "period": "2023.09–2027.06"}, "body": "2023.09-2027.06"}]
+    prof_3d = {"available_from": "2027年1月10日起", "duration": "3个月", "days_per_week": "每周3天"}
+
+    w_zh = check_jd_eligibility("每周4天，连续3个月。", edu, prof_3d)
+    assert any(w["type"] == "days_per_week" for w in w_zh), w_zh
+
+    w_en = check_jd_eligibility("4 days/week for 3 months.", edu, prof_3d)
+    assert any(w["type"] == "days_per_week" for w in w_en), w_en
+
+    w_en_word = check_jd_eligibility("Must commit five days weekly for 3 months.", edu, prof_3d)
+    assert any(w["type"] == "days_per_week" for w in w_en_word), w_en_word
+
+    w_ok = check_jd_eligibility("每周至少3天，连续3个月。", edu, prof_3d)
+    assert not any(w["type"] == "days_per_week" for w in w_ok), w_ok
+    print("PASS: V2.1.1 #1 weekly days_per_week (ZH/EN digits & words) caught without false positives")
+
+
+def test_v211_cantonese_proficiency_beginner_unknown_songs_vs_fluent():
+    edu = [{"meta": {"title": "某大学 本科", "period": "2024.09–2028.06"}, "body": "2024.09-2028.06"}]
+    jd_zh = "香港现场办公，粤语口语流利必需；每周4天，3个月。"
+    jd_en = "Written English preferred. Fluent spoken Cantonese is mandatory; Mandarin cannot substitute."
+
+    # 1. 初级粤语 -> FAIL
+    prof_beg = {"days_per_week": "每周4天", "duration": "4个月", "languages": "普通话流利；只会初级粤语"}
+    w_beg = check_jd_eligibility(jd_zh, edu, prof_beg)
+    assert any(w["type"] == "language" and w.get("status") == "fail" for w in w_beg), w_beg
+
+    # 2. 水平未知 -> NEEDS_CONFIRMATION
+    prof_unk = {"days_per_week": "每周4天", "duration": "4个月", "languages": "普通话流利；粤语：未知（未提供信息）"}
+    w_unk = check_jd_eligibility(jd_en, edu, prof_unk)
+    assert any(w["type"] == "language" and w.get("status") == "needs_confirmation" for w in w_unk), w_unk
+
+    # 3. 只是喜欢粤语歌曲（写在 interests 或卡片兴趣里）-> 绝不误放行！
+    prof_song = {"days_per_week": "每周4天", "duration": "4个月", "interests": "喜欢听粤语歌曲、看港片"}
+    song_card = {"meta": {"id": "c1", "category": "domain_profile"}, "body": "- 兴趣爱好：喜欢听粤语歌曲。"}
+    w_song = check_jd_eligibility(jd_zh, edu, prof_song, all_cards=[song_card])
+    assert any(w["type"] == "language" for w in w_song), f"Cantonese songs falsely passed fluent requirement: {w_song}"
+
+    # 4. 明确粤语流利 -> PASS（0 预警）
+    prof_fluent = {"days_per_week": "每周4天", "duration": "4个月", "languages": "Mandarin: 流利；Cantonese: 流利"}
+    w_ok1 = check_jd_eligibility(jd_zh, edu, prof_fluent)
+    w_ok2 = check_jd_eligibility(jd_en, edu, prof_fluent)
+    assert not any(w["type"] == "language" for w in w_ok1), w_ok1
+    assert not any(w["type"] == "language" for w in w_ok2), w_ok2
+    print("PASS: V2.1.1 #2 Cantonese proficiency (beginner/unknown/songs blocked, fluent passed)")
+
+
+def test_v22_structured_eligibility_and_or_and_three_states():
+    from src.eligibility import build_candidate_facts, evaluate_eligibility_against_schema
+
+    # 模拟 3 位差异候选人事实（纯确定性，0 LLM）
+    edu_a = [{"meta": {"title": "香港某大学 商业分析本科", "period": "2024.09–2028.06"}, "body": "本科在读 商业分析"}]
+    cand_a = build_candidate_facts(
+        edu_a,
+        {"available_from": "2027年2月1日起", "duration": "4个月", "days_per_week": "每周4天", "target_city": "香港；完全远程"},
+        [{"meta": {"id": "c1", "title": "Excel分析", "verified_skills": ["Excel", "SQL"]}, "body": "Excel SQL"}],
+        baseline_override={"education_status": "本科全日制在读", "graduation": "2028-06", "start": "2027-02-01", "max_days": 4, "max_months": 4, "work_location": ["香港", "完全远程"], "languages": {"Cantonese": "流利", "English": "IELTS 7.0"}},
+    )
+    edu_c = [{"meta": {"title": "某大学 电子信息工程本科", "period": "2022.09–2026.06"}, "body": "电子信息工程"}]
+    cand_c = build_candidate_facts(
+        edu_c,
+        {"available_from": "2027年1月3日起", "duration": "6个月", "days_per_week": "每周5天", "target_city": "深圳；完全远程"},
+        [{"meta": {"id": "c2", "title": "Python测试", "verified_skills": ["Python"]}, "body": "Python 串口日志"}],
+        baseline_override={"education_status": "本科已毕业，当前非在读", "graduation": "2026-06", "start": "2027-01-03", "max_days": 5, "max_months": 6, "work_location": ["深圳", "完全远程"], "languages": {"Cantonese": "未知（未提供信息）", "English": "IELTS 6.0"}},
+    )
+
+    # 1. OR 逻辑：在读 OR 2026年1月后毕业 + 远程 + Excel基础必需
+    schema_or = {
+        "status_or_clauses": [
+            {"enrollment": "enrolled", "allowed_degrees": [], "specific_grade": None, "grad_ym_min": None, "grad_ym_max": None, "excluded_grad_years": []},
+            {"enrollment": "graduated", "allowed_degrees": [], "specific_grade": None, "grad_ym_min": "2026-01", "grad_ym_max": None, "excluded_grad_years": []},
+        ],
+        "location": {"mode": "remote", "allowed_cities": ["香港", "深圳"]},
+        "start_date_latest": "2027-02-01",
+        "min_days_per_week": 3,
+        "min_months": 3,
+        "hard_languages": [],
+        "hard_skills": ["Excel"],
+        "hard_skill_or_groups": [],
+        "hard_majors": [],
+    }
+    res_a = evaluate_eligibility_against_schema(schema_or, cand_a)
+    res_c = evaluate_eligibility_against_schema(schema_or, cand_c)
+    assert res_a["verdict"] == "PASS", res_a
+    # 候选人 C 满足毕业年份与远程，但事实库未提及 Excel -> 必须是 NEEDS_CONFIRMATION（不是 PASS 也不是误判届别 FAIL！）
+    assert res_c["verdict"] == "NEEDS_CONFIRMATION", res_c
+    assert any(w["type"] == "hard_skill" for w in res_c["needs_confirmation_clauses"]), res_c
+
+    # 2. 远程 + 强制流利粤语：A -> PASS，C（粤语未知）-> NEEDS_CONFIRMATION
+    schema_cant = {
+        "status_or_clauses": [
+            {"enrollment": "enrolled"},
+            {"enrollment": "graduated", "grad_ym_min": "2026-01"},
+        ],
+        "location": {"mode": "remote", "allowed_cities": ["香港", "深圳"]},
+        "start_date_latest": "2027-02-01",
+        "min_days_per_week": 3,
+        "min_months": 3,
+        "hard_languages": [{"language": "Cantonese", "required_level": "fluent"}],
+        "hard_skills": [],
+        "hard_skill_or_groups": [],
+        "hard_majors": [],
+    }
+    assert evaluate_eligibility_against_schema(schema_cant, cand_a)["verdict"] == "PASS"
+    res_c_cant = evaluate_eligibility_against_schema(schema_cant, cand_c)
+    assert res_c_cant["verdict"] == "NEEDS_CONFIRMATION", res_c_cant
+
+    # 3. 香港现场办公 + 2028届本科在读：A -> PASS，C -> FAIL（地点 + 在读 + 届别）
+    schema_hk = {
+        "status_or_clauses": [{"enrollment": "enrolled", "allowed_degrees": ["bachelor"], "grad_ym_min": "2028-01", "grad_ym_max": "2028-12"}],
+        "location": {"mode": "onsite", "allowed_cities": ["香港"]},
+        "start_date_latest": "2027-02-01",
+        "min_days_per_week": 4,
+        "min_months": 4,
+        "hard_languages": [],
+        "hard_skills": ["Excel"],
+        "hard_skill_or_groups": [],
+        "hard_majors": [],
+    }
+    assert evaluate_eligibility_against_schema(schema_hk, cand_a)["verdict"] == "PASS"
+    res_c_hk = evaluate_eligibility_against_schema(schema_hk, cand_c)
+    assert res_c_hk["verdict"] == "FAIL", res_c_hk
+
+    # 4. 书面读写已确认但口语未确认（如 IELTS 6.0，可读技术文档，英文口语流利未确认）：basic -> PASS，fluent -> NEEDS_CONFIRMATION
+    cand_en_part = build_candidate_facts(
+        edu_c, {}, [],
+        baseline_override={"education_status": "本科已毕业", "graduation": "2026-06", "languages": {"English": "IELTS 6.0，可读技术文档，英文口语流利未确认"}},
+    )
+    assert evaluate_eligibility_against_schema({"hard_languages": [{"language": "English", "required_level": "basic"}]}, cand_en_part)["verdict"] == "PASS"
+    assert evaluate_eligibility_against_schema({"hard_languages": [{"language": "English", "required_level": "fluent"}]}, cand_en_part)["verdict"] == "NEEDS_CONFIRMATION"
+    print("PASS: V2.2 structured eligibility engine (AND/OR + PASS / FAIL / NEEDS_CONFIRMATION)")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -753,4 +887,7 @@ if __name__ == "__main__":
     test_v21_en_seconds_regex_no_false_positive()
     test_v21_en_ownership_and_rf_causal_confusion_caught()
     test_v21_en_translated_card_not_false_missing_and_key_evidence_gate()
-    print("\nALL 30 V2.1 REGRESSION TESTS PASSED!")
+    test_v211_weekly_days_per_week_caught()
+    test_v211_cantonese_proficiency_beginner_unknown_songs_vs_fluent()
+    test_v22_structured_eligibility_and_or_and_three_states()
+    print("\nALL 33 V2.2 REGRESSION TESTS PASSED!")
