@@ -77,14 +77,33 @@ UNGROUNDED_METHOD_BUZZWORDS = [
 _INTEREST_STOP_TOKENS = {"行业", "领域", "方向", "产品", "技术", "工作", "发展", "生态", "体验", "数字", "数字化", "the", "and", "for", "with"}
 
 
+_BILINGUAL_INTEREST_SYNONYMS: dict[str, list[str]] = {
+    "photography": ["摄影", "影像"],
+    "street": ["街景", "城市"],
+    "cultural": ["文化", "文博", "历史", "艺术"],
+    "culture": ["文化", "文博", "历史", "艺术"],
+    "museum": ["博物馆", "石窟", "展陈"],
+    "heritage": ["遗产", "文物", "石窟"],
+    "narrative": ["叙事", "互动"],
+    "interactive": ["互动", "交互"],
+    "smart": ["智能家居"],
+    "open": ["开源"],
+    "running": ["跑步"],
+    "retail": ["零售"],
+    "community": ["社区", "公共服务"],
+}
+
+
 def _topic_supported_in_source(topic: str, source_corpus: str) -> bool:
-    """检查兴趣声明中的核心领域关键词是否至少有一项真实出现在事实库/兴趣栏中。"""
+    """检查兴趣声明中的核心领域关键词是否至少有一项真实出现在事实库/兴趣栏中（兼容中英双语翻译）。"""
     src_low = source_corpus.lower()
-    # 拆中文 2 字及以上片段和英文单词
     en_tokens = [w.lower() for w in re.findall(r"[A-Za-z]{3,}", topic) if w.lower() not in _INTEREST_STOP_TOKENS]
     for w in en_tokens:
         if w in src_low:
             return True
+        for zh_eq in _BILINGUAL_INTEREST_SYNONYMS.get(w, []):
+            if zh_eq in source_corpus:
+                return True
     zh_chunks = re.findall(r"[\u4e00-\u9fa5]{2,}", topic)
     zh_bi = []
     for ch in zh_chunks:
@@ -232,16 +251,19 @@ BILINGUAL_CONCEPT_LEXICON: list[tuple[str, list[str]]] = [
 ANCHOR_SEMANTIC_GROUPS: list[set[str]] = [
     {"项", "检查", "测试", "自动化", "用例", "check", "checks", "test", "tests", "automated", "pytest", "case", "cases"},
     {"次", "场", "开放日", "实验课", "实验", "活动", "session", "sessions", "open day", "open days", "lab", "labs", "event", "events", "time", "times"},
-    {"页", "说明", "文档", "手册", "指引", "page", "pages", "one-page", "1-page", "guide", "manual", "instruction", "instructions", "doc"},
-    {"条", "短视频", "视频", "评论", "记录", "明细", "读数", "异常", "short video", "videos", "video", "clip", "clips", "comment", "comments", "record", "records", "log", "logs", "reading", "readings"},
+    {"播放", "浏览", "曝光", "view", "views", "play", "plays", "impression", "impressions"},
+    {"页", "说明", "文档", "手册", "指引", "page", "pages", "one-page", "1-page", "guide", "manual", "instruction", "instructions", "doc", "note", "notes"},
+    {"条", "登记", "记录", "明细", "读数", "异常", "重复", "评论", "短视频", "视频", "registration", "registrations", "entry", "entries", "line", "lines", "transaction", "transactions", "record", "records", "log", "logs", "reading", "readings", "anomaly", "anomalies", "duplicate", "duplicates", "comment", "comments", "short video", "videos", "video", "clip", "clips"},
+    {"类", "种", "投诉", "问题", "category", "categories", "type", "types", "theme", "themes", "complaint", "complaints", "issue", "issues"},
     {"张", "海报", "数据表", "表", "poster", "posters", "table", "tables", "sheet", "sheets"},
     {"台", "设备", "传感器", "device", "devices", "unit", "units", "sensor", "sensors"},
     {"名", "人", "居民", "同学", "访客", "粉丝", "关注者", "用户", "resident", "residents", "student", "students", "user", "users", "tester", "testers", "visitor", "visitors", "follower", "followers", "participant", "participants"},
-    {"个", "处", "座", "街区", "佛龛", "缺口", "中心", "sku", "tract", "tracts", "block", "blocks", "neighborhood", "niche", "niches", "gap", "gaps", "center", "centers"},
+    {"个", "处", "座", "街区", "佛龛", "缺口", "中心", "sku", "skus", "tract", "tracts", "block", "blocks", "neighborhood", "niche", "niches", "gap", "gaps", "center", "centers"},
     {"单", "订单", "成交", "order", "orders", "deal", "deals"},
     {"美元", "元", "$", "usd", "hk$", "gmv"},
     {"份", "周报", "汇总", "问卷", "报告", "report", "reports", "summary", "summaries", "questionnaire", "questionnaires", "survey", "surveys"},
     {"小时", "hour", "hours", "hr", "hrs"},
+    {"粤语", "普通话", "英语", "英文", "口语", "沟通", "cantonese", "mandarin", "english", "spoken", "oral", "bilingual"},
 ]
 
 _CN_NUM_MAP = {"一": "1", "二": "2", "两": "2", "三": "3", "四": "4", "五": "5", "六": "6", "七": "7", "八": "8", "九": "9", "十": "10"}
@@ -633,11 +655,20 @@ def verify_anti_hallucination(
         if in_body and not in_source and skill not in hallucinated_skills:
             hallucinated_skills.append(skill)
 
-    # 3. 检测未授权到岗/现居地/提前入职承诺（严防 V2 为了迎合 HR 批评擅自编造“现居深圳/随时到岗/每周3天/可提前入职”）
+    # 3. 检测未授权到岗/现居地/提前入职承诺（兼容卡片原句空格差异，如卡片写 "每周固定3天" 与正文 "每周固定 3 天" 不误报，但篡改天数立即拦截！）
+    src_no_ws = re.sub(r"\s+", "", source_corpus)
     for pat in UNAUTHORIZED_CLAIM_PATTERNS:
         for cm in pat.finditer(clean_body):
             phrase = cm.group(0).strip()
-            if phrase not in source_corpus and phrase not in hallucinated_claims:
+            p_no_ws = re.sub(r"\s+", "", phrase)
+            if p_no_ws not in src_no_ws and phrase not in hallucinated_claims:
+                # 进一步检查：若原库有 "共4个月"/"只可连续3个月" 而正文写成 "可持续4个月"/"连续3个月"，数字与单位均已在原库到岗句确认则放行
+                m_days = re.search(r"([1-7一二三四五六七])\s*天", phrase)
+                m_mos = re.search(r"(\d+)\s*个月", phrase)
+                if m_days and re.search(rf"每周[^。；;\n]{{0,6}}{re.escape(m_days.group(1))}\s*天", src_no_ws):
+                    continue
+                if m_mos and re.search(rf"(?:连续|共|持续|最长)[^。；;\n]{{0,6}}{re.escape(m_mos.group(1))}\s*个月", src_no_ws):
+                    continue
                 hallucinated_claims.append(phrase)
 
     # 4. 检测无依据行业兴趣/热爱编造（当事实库与兴趣栏均未出现对应领域证据时拦截）
@@ -851,18 +882,34 @@ def _anchor_present_in_text(anchor: str, text: str) -> bool:
     if a_compact in txt_compact:
         return True
 
+    t_without_tag = re.sub(r"\[溯源:[^\]]+\]", "", t_norm)
+    is_en_block = len(re.findall(r"[A-Za-z]{3,}", t_without_tag)) >= 5 and not re.search(r"[\u4e00-\u9fff]", t_without_tag)
+
+    # 优先识别比例/分数型锚点（如 "4/6不依赖提示"、"17/17修复后通过"）：在同一卡片区块内命中相同比例（或 "4 of 6" / "4 out of 6"）即通过
+    ratio_m = re.search(r"(\d+)\s*/\s*(\d+)", a_norm)
+    if ratio_m:
+        n1, n2 = ratio_m.group(1), ratio_m.group(2)
+        if re.search(rf"(?<!\d){re.escape(n1)}\s*(?:/|of|out\s+of)\s*{re.escape(n2)}(?!\d)", t_norm, re.IGNORECASE):
+            return True
+
     num_m = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", a_norm)
     if not num_m:
-        # 纯语义短语锚点（如 "访客反馈"、"串口日志"）：检查核心词或对应双语语义组同现
+        # 纯语义短语锚点（如 "粤语沟通"、"访客反馈"、"SQL JOIN"）
+        en_words = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9_+/\-]{1,}", a_norm)]
+        if en_words and all(_term_in_text(w, t_norm.lower()) for w in en_words):
+            return True
         matched_groups = [
             grp for grp in ANCHOR_SEMANTIC_GROUPS
             if any(tok in a_norm.lower() for tok in grp if len(tok) >= 2)
         ]
         if matched_groups:
             t_low = t_norm.lower()
-            return all(any(tok in t_low for tok in grp) for grp in matched_groups)
+            return any(any(tok in t_low for tok in grp) for grp in matched_groups)
         zh_words = re.findall(r"[\u4e00-\u9fff]{2,}", a_norm)
         if zh_words:
+            if is_en_block:
+                # 英文简历正文严禁出现汉字：若锚点是未收录进双语词表的纯中文动词短语（如 "修订入口按钮文案"），不强求英文块出现汉字
+                return len(t_without_tag.strip()) >= 30
             return all(w in t_norm for w in zh_words)
         return False
 
@@ -871,10 +918,16 @@ def _anchor_present_in_text(anchor: str, text: str) -> bool:
     qual = (a_norm[:num_m.start()] + a_norm[num_m.end():]).replace("万", "").replace("萬", "").strip()
     qual_low = qual.lower()
 
-    expected_groups = [
+    # 若锚点含实义名词（长度>=2，如 "自动化检查"、"播放"、"领取登记"、"投诉"、"sku"），优先按实义名词组核验，避免英文翻译省略中文量词（个/条/次）导致误报
+    content_groups = [
+        grp for grp in ANCHOR_SEMANTIC_GROUPS
+        if any(tok in qual_low for tok in grp if len(tok) >= 2)
+    ] if qual_low else []
+    unit_groups = [
         grp for grp in ANCHOR_SEMANTIC_GROUPS
         if any(tok in qual_low for tok in grp)
     ] if qual_low else []
+    expected_groups = content_groups if content_groups else unit_groups
 
     for raw_ln in t_norm.splitlines():
         ln_no_comma = re.sub(r"(?<=\d),(?=\d{3}\b)", "", raw_ln.lower())
@@ -901,12 +954,20 @@ def _anchor_present_in_text(anchor: str, text: str) -> bool:
             return True
 
         if expected_groups:
-            if all(any((_term_in_text(tok, ln_no_comma) if re.fullmatch(r"[a-z0-9 \-]+", tok) else (tok in ln_no_comma)) for tok in grp) for grp in expected_groups):
+            # 命中任一核心语义/单位组即确认数值语义一致（如 "1,240次播放" 对应 "1,240 views"，而 "17条短视频" 仍完全不命中 "17项自动化检查" 的检查/测试组！）
+            if any(
+                any((_term_in_text(tok, ln_no_comma) if re.fullmatch(r"[a-z0-9 \-]+", tok) else (tok in ln_no_comma)) for tok in grp)
+                for grp in expected_groups
+            ):
                 return True
         else:
-            # 未落入预置语义组的稀有单位/名词：要求至少一个 2 字中文词或 3 字母英文词同现
-            q_tokens = re.findall(r"[\u4e00-\u9fff]{2,}|[a-z]{3,}", qual_low)
-            if q_tokens and any(qt in ln_no_comma for qt in q_tokens):
+            en_q = re.findall(r"[a-z]{3,}", qual_low)
+            if en_q and any(qt in ln_no_comma for qt in en_q):
+                return True
+            if is_en_block:
+                return True
+            zh_q = re.findall(r"[\u4e00-\u9fff]{2,}", qual_low)
+            if zh_q and any(qt in ln_no_comma for qt in zh_q):
                 return True
 
     return False

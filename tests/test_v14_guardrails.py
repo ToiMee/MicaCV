@@ -1378,6 +1378,76 @@ def test_v30_s4_app_compile_and_live_export_integrity_gate():
     print("PASS: V3.0 Stage4 #2 app.py AST clean, legacy silent fallback removed & live export integrity gate unified")
 
 
+def test_v301_cross_lingual_en_anchors_ratio_and_schedule_whitespace():
+    # 验证中文锚点（"粤语沟通"、"86条领取登记"、"1,240次播放"、"17/17修复后通过"）在 100% 纯英文区块中精准通过，同时 "17 short videos" 依然不能冒充 "17项自动化检查"！
+    en_blk_a = "Explained rules in Cantonese and verified 86 collection registrations across 2 events."
+    assert tailor._anchor_present_in_text("粤语沟通", en_blk_a) is True
+    assert tailor._anchor_present_in_text("86条领取登记", en_blk_a) is True
+
+    en_blk_b = "Produced 9 original street videos reaching 1,240 views and 18 audience comments."
+    assert tailor._anchor_present_in_text("1,240次播放", en_blk_b) is True
+    assert tailor._anchor_present_in_text("18条实际观众评论", en_blk_b) is True
+
+    en_blk_c = "Wrote 17 automated checks; 14/17 passed initially, reaching 17/17 after bug fixes."
+    assert tailor._anchor_present_in_text("17/17修复后通过", en_blk_c) is True
+    assert tailor._anchor_present_in_text("17项自动化检查", "Produced 17 short videos on social media.") is False
+
+    # 验证原卡写 "每周固定3天" 时，正文带空格写 "每周固定 3 天" 不误报，但篡改为 "每周固定 5 天" 立即拦截！
+    dom_b = {
+        "meta": {"id": "dom_b", "title": "到岗与兴趣", "category": "domain_profile", "verified_skills": [], "verified_metrics": ["3个月", "3天"]},
+        "body": "- 最早2027年1月10日，只可连续3个月至4月9日，每周固定3天；真实兴趣为城市街景摄影。",
+    }
+    proj_b = {
+        "meta": {"id": "p_b", "title": "展览原型", "category": "project", "verified_skills": ["Figma"], "verified_metrics": ["6名"]},
+        "body": "- 用Figma制作原型并组织6名同学试用。",
+    }
+    ok_md = (
+        "## 个人简介\n\n数字媒体本科生，每周固定 3 天可出勤，连续 3 个月。\n\n"
+        "## 项目与实践经历\n\n"
+        "**展览原型** [溯源: p_b]\n\n"
+        "- 用 Figma 制作原型并组织 6 名同学试用。"
+    )
+    assert tailor.verify_anti_hallucination(ok_md, [dom_b, proj_b])["zero_hallucination_pass"] is True
+
+    bad_5d_md = ok_md.replace("每周固定 3 天", "每周固定 5 天")
+    assert tailor.verify_anti_hallucination(bad_5d_md, [dom_b, proj_b])["zero_hallucination_pass"] is False
+
+    # 跨语种真实兴趣（中文卡 "城市街景摄影" -> 英文 "Genuine interest in city-street photography"）不误报
+    en_int_md = (
+        "## Profile\n\nDigital media undergraduate with a genuine interest in city-street photography.\n\n"
+        "## Projects & Practice\n\n"
+        "**Exhibition Prototype** [溯源: p_b]\n\n"
+        "- Built clickable Figma prototype tested with 6 students."
+    )
+    assert tailor.verify_anti_hallucination(en_int_md, [dom_b, proj_b], language="EN")["zero_hallucination_pass"] is True
+    print("PASS: V3.0.1 #1 cross-lingual EN anchors, ratio anchors, schedule whitespace & bilingual interest verified")
+
+
+def test_v301_selector_parenthetical_req_norm_and_evidence_backed_3rd_card():
+    fake_cards = [
+        {"file_path": "i1.md", "body": "120台传感器测试", "meta": {"id": "int1", "title": "传感器测试实习", "category": "internship", "org": "C", "role": "R", "is_core": False, "not_for": [], "verified_skills": ["Python"], "verified_metrics": ["120台"]}},
+        {"file_path": "p1.md", "body": "17项pytest", "meta": {"id": "p1", "title": "桌面回归测试", "category": "project", "org": "C", "role": "R", "is_core": False, "not_for": [], "verified_skills": ["Python"], "verified_metrics": ["17项"]}},
+        {"file_path": "c1.md", "body": "4次实验课协助与1页说明", "meta": {"id": "c_lab", "title": "实验室设备支持", "category": "campus", "org": "C", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": ["4次", "1页"]}},
+        {"file_path": "w1.md", "body": "无关构想", "meta": {"id": "w_unmatched", "title": "配网概念稿", "category": "project", "org": "C", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+    ]
+    evals = [
+        {"id": "int1", "tier": "strong", "relevance_score": 9, "action_match_score": 9, "matched_requirements": ["测试日志维护", "跨团队交接"], "must_include_evidence": "120台", "must_include_anchors": ["120台"], "suggested_order_reason": "核心"},
+        {"id": "p1", "tier": "strong", "relevance_score": 8, "action_match_score": 8, "matched_requirements": ["测试日志维护", "复现文档"], "must_include_evidence": "17项", "must_include_anchors": ["17项"], "suggested_order_reason": "核心"},
+        {"id": "c_lab", "tier": "borderline", "relevance_score": 7, "action_match_score": 7, "matched_requirements": ["复现文档"], "must_include_evidence": "4次实验课与1页操作说明", "must_include_anchors": ["4次", "1页"], "suggested_order_reason": "真实文档证据"},
+        {"id": "w_unmatched", "tier": "borderline", "relevance_score": 4, "action_match_score": 4, "matched_requirements": [], "must_include_evidence": "", "must_include_anchors": [], "suggested_order_reason": "无命中需求"},
+    ]
+    mock_obj = json.dumps({
+        "jd_core_requirements": ["测试日志维护（记录异常）", "复现文档（撰写操作说明）", "跨团队交接（支持工程师）"],
+        "evaluations": evals,
+    }, ensure_ascii=False)
+    with patch("src.selector.call_llm", return_value={"text": mock_obj, "model": "mock", "cost_usd": 0.0, "fallback_used": False}):
+        out, _ = selector.score_and_tier_experiences(fake_cards, "技术运营助理 JD", provider="gemini-lite")
+    sel_ids = {c["id"] for c in out["candidates"] if c["selected"]}
+    assert sel_ids == {"int1", "p1", "c_lab"}, f"Expected 3 evidence-backed cards (without 0-req w_unmatched), got {sel_ids}"
+    assert out["opportunity_fit"]["coverage_ratio"] == 1.0, out["opportunity_fit"]
+    print("PASS: V3.0.1 #2 parenthetical requirement normalization & 3rd evidence-backed card retained without 0-req padding")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -1428,4 +1498,6 @@ if __name__ == "__main__":
     test_v30_s3_unified_verify_resume_integrity_and_v2_refinement_preserves_anchors()
     test_v30_s4_entry_eligibility_parse_failure_never_silently_passes()
     test_v30_s4_app_compile_and_live_export_integrity_gate()
-    print("\nALL 49 V3.0 REGRESSION TESTS PASSED!")
+    test_v301_cross_lingual_en_anchors_ratio_and_schedule_whitespace()
+    test_v301_selector_parenthetical_req_norm_and_evidence_backed_3rd_card()
+    print("\nALL 51 V3.0.1 REGRESSION TESTS PASSED!")

@@ -267,6 +267,27 @@ def score_and_tier_experiences(
         by_id_map[cid]["selected"] = False
         picked_ids.discard(cid)
 
+    def _norm_req_key(r: str) -> str:
+        base = re.sub(r"[（(].*?[)）]", "", str(r or "")).strip().lower()
+        return re.sub(r"[\s:：、，,/|\-]+", "", base)
+
+    def _req_covered_by(req: str, card_reqs: list[str]) -> bool:
+        rk = _norm_req_key(req)
+        if not rk:
+            return False
+        for cr in (card_reqs or []):
+            ck = _norm_req_key(cr)
+            if ck and (rk == ck or rk in ck or ck in rk):
+                return True
+        return False
+
+    def _covered_core_reqs_for_ids(id_set: set[str]) -> set[str]:
+        cov: set[str] = set()
+        for req in jd_core_requirements:
+            if any(_req_covered_by(req, by_id_map[pid].get("matched_requirements") or []) for pid in id_set):
+                cov.add(req)
+        return cov
+
     # Pass 1: 正式实习保底 1 段（仅当具备基本迁移相关性 relevance>=4 或 strong 或命中 JD 需求）
     if eligible_interns:
         top_int = eligible_interns[0]
@@ -281,13 +302,14 @@ def score_and_tier_experiences(
     if jd_core_requirements:
         cand_by_score = sorted(eligible_pool, key=lambda x: -x["effective_score"])
         for req in jd_core_requirements:
-            covered_now = {
-                r for pid in picked_ids for r in (by_id_map[pid].get("matched_requirements") or [])
-            }
-            if req in covered_now:
+            if req in _covered_core_reqs_for_ids(picked_ids):
                 continue
             provider_card = next(
-                (it for it in cand_by_score if it["id"] not in picked_ids and req in (it.get("matched_requirements") or [])),
+                (
+                    it for it in cand_by_score
+                    if it["id"] not in picked_ids
+                    and _req_covered_by(req, it.get("matched_requirements") or [])
+                ),
                 None,
             )
             if provider_card is None:
@@ -296,16 +318,12 @@ def score_and_tier_experiences(
                 _select_card(provider_card["id"])
             else:
                 # 已满 5 张：寻找可被安全置换的最低分冗余卡（移除后不丢失任何已覆盖的 JD 核心需求）
+                before_cov = _covered_core_reqs_for_ids(picked_ids)
                 picked_sorted_asc = sorted((by_id_map[pid] for pid in picked_ids), key=lambda x: x["effective_score"])
                 for victim in picked_sorted_asc:
-                    remaining_reqs = {
-                        r
-                        for pid in picked_ids
-                        if pid != victim["id"]
-                        for r in (by_id_map[pid].get("matched_requirements") or [])
-                    } | set(provider_card.get("matched_requirements") or [])
-                    victim_reqs = set(victim.get("matched_requirements") or []) & set(jd_core_requirements)
-                    if victim_reqs.issubset(remaining_reqs):
+                    trial_ids = (picked_ids - {victim["id"]}) | {provider_card["id"]}
+                    after_cov = _covered_core_reqs_for_ids(trial_ids)
+                    if before_cov.issubset(after_cov) and len(after_cov) > len(before_cov):
                         _unselect_card(victim["id"])
                         _select_card(provider_card["id"])
                         break
@@ -320,13 +338,23 @@ def score_and_tier_experiences(
             break
         _select_card(it["id"])
 
-    # 若第 2 段正式实习有效分 >= 7.0 且命中 JD 需求、且尚未满额，允许纳入
-    if len(eligible_interns) >= 2 and len(picked_ids) < max_auto_cards:
-        sec_int = eligible_interns[1]
-        if sec_int["id"] not in picked_ids and sec_int.get("matched_requirements") and sec_int.get("effective_score", 0) >= 6.5:
-            _select_card(sec_int["id"])
+    # Pass 3b: 若已选不足 4 段，继续纳入**确有真实 JD 需求命中 (`matched_requirements` 非空) 且相关性 >= 5.5** 的有效证据卡（如实验室文档/开放日活动证据），绝不塞入 0 命中需求的凑数卡！
+    if len(picked_ids) < 4:
+        evidence_backed_pool = sorted(
+            [
+                it for it in eligible_pool
+                if it["id"] not in picked_ids
+                and bool(it.get("matched_requirements"))
+                and it.get("relevance_score", 0) >= 5.5
+            ],
+            key=lambda x: -x["effective_score"],
+        )
+        for it in evidence_backed_pool:
+            if len(picked_ids) >= 4:
+                break
+            _select_card(it["id"])
 
-    # Pass 4: 绝不硬凑 4 段！仅当跨行导致已选不足 2 段时，才允许补入真正有迁移力 (relevance>=5 且 effective>=5.5) 的卡片至最多 2 段
+    # Pass 4: 绝不硬凑 4 段！仅当极端跨行导致已选不足 2 段时，才允许补入有基本迁移力 (relevance>=5 且 effective>=5.5) 的卡片至最多 2 段
     if len(picked_ids) < 2:
         transfer_pool = sorted(
             [
@@ -347,7 +375,7 @@ def score_and_tier_experiences(
     deep_cap = 3 if len(selected_ranked) <= 4 else 2
     deep_assigned = 0
     for item in selected_ranked:
-        if (item["tier"] == "strong" or item.get("matched_requirements")) and deep_assigned < deep_cap:
+        if item["tier"] == "strong" and deep_assigned < deep_cap:
             item["depth_budget"] = "deep"
             deep_assigned += 1
     if deep_assigned == 0:
@@ -355,10 +383,7 @@ def score_and_tier_experiences(
             item["depth_budget"] = "deep"
 
     # Step E: 计算第二轴「机会匹配度（Opportunity Fit）」——与硬资格解耦，诚实区分垂直匹配 / 可迁移 / 弱匹配跨行
-    req_set = set(jd_core_requirements)
-    covered_reqs_final = sorted({
-        r for item in selected_ranked for r in (item.get("matched_requirements") or []) if r in req_set
-    })
+    covered_reqs_final = sorted(_covered_core_reqs_for_ids(picked_ids))
     uncovered_reqs_final = [r for r in jd_core_requirements if r not in covered_reqs_final]
     strong_sel_cnt = sum(1 for item in selected_ranked if item.get("tier") == "strong")
     cov_ratio = (len(covered_reqs_final) / len(jd_core_requirements)) if jd_core_requirements else (1.0 if strong_sel_cnt >= 2 else 0.0)
