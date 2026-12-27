@@ -74,6 +74,95 @@ UNGROUNDED_METHOD_BUZZWORDS = [
     "归因模型搭建",
 ]
 
+# V3.1 无依据定性效果断言拦截（不禁止真实的定性交付物/反馈/用途，只拦截原卡未证实的效果/收益断言！）
+UNGROUNDED_EFFECT_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (
+        re.compile(
+            r"(?:减少|降低|缩短|节省|节约|有效避免|避免|显著提升|有效提升|大幅提升|提高|提升|加快)(?:了)?"
+            r"(重复答疑|答疑次数|答疑成本|沟通成本|人工成本|排查时间|响应时间|工作量|出错率|错误率|差错率|漏检率|流失率|"
+            r"团队效率|工作效率|运营效率|处理效率|转化率|留存率|完成率|满意度|复用率)"
+        ),
+        "zh_effect",
+    ),
+    (
+        re.compile(r"(?:供|便于|方便)(?:后续|团队|新人|其他)[\u4e00-\u9fff]{0,8}(直接取用|直接使用|直接复用|参考复用)"),
+        "zh_reuse",
+    ),
+    (
+        re.compile(r"(?:剔除|过滤|筛选掉)(?:了)?(无效问卷|异常问卷|无效样本)"),
+        "zh_clean",
+    ),
+    (
+        re.compile(
+            r"\b(?:reduc(?:e|ed|ing)|cut(?:ting)?|sav(?:e|ed|ing)|improv(?:e|ed|ing)|boost(?:ed|ing)?|increas(?:e|ed|ing))\s+"
+            r"(repeat(?:ed)?\s+(?:questions|inquiries)|communication\s+costs?|troubleshooting\s+time|response\s+time|"
+            r"error\s+rates?|defect\s+rates?|team\s+efficiency|operational\s+efficiency|workflow\s+efficiency|"
+            r"conversion\s+rates?|completion\s+rates?|user\s+satisfaction)\b",
+            re.IGNORECASE,
+        ),
+        "en_effect",
+    ),
+    (
+        re.compile(r"\b(?:removed|filtered\s+out|excluded)\s+(invalid\s+(?:questionnaires?|surveys?|responses?))\b", re.IGNORECASE),
+        "en_clean",
+    ),
+    (
+        re.compile(r"\bfor\s+(direct\s+reuse)\s+by\s+(?:subsequent|future)\s+(?:courses?|teams?|cohorts?)\b", re.IGNORECASE),
+        "en_reuse",
+    ),
+]
+
+_GENERIC_JD_OBJECTS = {
+    "报告", "总结", "文档", "记录", "表格", "数据", "内容", "脚本", "方案", "流程",
+    "清单", "问题", "材料", "资料", "说明", "结果", "分析", "汇报", "文案", "信息",
+    "周报", "日报", "月报", "指标", "需求", "反馈", "用户", "客户", "团队", "项目",
+    "分析报告", "调研报告", "工作文档", "数据表", "数据整理", "汇报材料", "使用说明", "操作说明",
+    "项目文档", "活动方案", "内容策划", "数据分析", "市场分析", "竞品分析", "问题记录",
+}
+
+
+def _extract_jd_exclusive_action_phrases(jd_text: str) -> list[tuple[str, str]]:
+    """
+    从 JD 原文提取高辨识度职责动宾短语 `(exact_phrase, object_core)`，用于拦截模型把 JD 独有动作
+    （如「注明调查局限」「剔除无效问卷」「建立数据字典」）反抄进事实库并无此事的过往卡片。
+    """
+    if not jd_text or not jd_text.strip():
+        return []
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    # 高特异度中文动作（2–6 字宾语）
+    for m in re.finditer(r"(注明|剔除|抽样|核销|回访|质检|标定)([\u4e00-\u9fff]{2,6})", jd_text):
+        phrase = m.group(0).strip()
+        obj = m.group(2).strip()
+        if obj in _GENERIC_JD_OBJECTS or phrase in seen:
+            continue
+        seen.add(phrase)
+        found.append((phrase, obj))
+    # 常见动词 + 高特异度宾语（3–6 字且不在通用词表内）
+    for m in re.finditer(r"(撰写|编写|建立|搭建|制定|输出)([\u4e00-\u9fff]{3,6})", jd_text):
+        phrase = m.group(0).strip()
+        obj = m.group(2).strip()
+        if obj in _GENERIC_JD_OBJECTS or any(obj.endswith(g) for g in ("报告", "文档", "说明", "记录", "材料", "资料", "清单", "方案")) or phrase in seen:
+            continue
+        seen.add(phrase)
+        found.append((phrase, obj))
+    # 英文高特异度 JD 职责短语
+    jd_low = jd_text.lower()
+    for en_phrase, en_obj in [
+        ("note survey limitations", "limitations"),
+        ("document survey limitations", "limitations"),
+        ("survey limitations", "limitations"),
+        ("data limitations", "limitations"),
+        ("invalid questionnaires", "invalid"),
+        ("invalid responses", "invalid"),
+        ("attribution model", "attribution"),
+        ("pricing strategy", "pricing"),
+    ]:
+        if en_phrase in jd_low and en_phrase not in seen:
+            seen.add(en_phrase)
+            found.append((en_phrase, en_obj))
+    return found
+
 _INTEREST_STOP_TOKENS = {"行业", "领域", "方向", "产品", "技术", "工作", "发展", "生态", "体验", "数字", "数字化", "the", "and", "for", "with"}
 
 
@@ -135,21 +224,25 @@ def _card_corpus_text(card: dict) -> str:
 
 
 def _match_title_card_ids(line: str, source_cards: list[dict]) -> list[str]:
-    """仅按条目标题文本匹配对应的原子事实卡片 ID（用于校验 [溯源: ...] 标签是否被错贴）。"""
+    """仅按条目标题文本匹配对应的原子事实卡片 ID（兼容「标题｜角色」与「机构｜标题（角色）」两种顺序）。"""
     cleaned = re.sub(r"\[溯源:[^\]]+\]", "", line)
     plain = re.sub(r"[*#`]", "", cleaned).strip()
     if not plain or plain.startswith("-"):
         return []
-    head_left = re.split(r"[|｜]", plain)[0].strip().lower()
-    if len(head_left) < 3:
+    raw_segs = [re.sub(r"[（(][^）)]{1,12}[）)]$", "", s).strip().lower() for s in re.split(r"[|｜]", plain)]
+    segs = [
+        s for s in raw_segs
+        if len(s) >= 3 and not re.fullmatch(r"\d{4}[\.\-/]\d{1,2}(?:\s*[–\-~—至]\s*(?:\d{4}[\.\-/]\d{1,2}|至今|present|current))?", s, re.IGNORECASE)
+    ]
+    if not segs:
         return []
     matched = []
     for c in source_cards:
         cid = c["meta"].get("id", "")
         if c["meta"].get("category") in ("domain_profile", "interests") or cid.startswith("ephemeral_"):
             continue
-        title_left = re.split(r"[|｜]", str(c["meta"].get("title", "")))[0].strip().lower()
-        if len(title_left) >= 3 and (title_left in head_left or head_left in title_left):
+        title_left = re.sub(r"[（(][^）)]{1,12}[）)]$", "", re.split(r"[|｜]", str(c["meta"].get("title", "")))[0]).strip().lower()
+        if len(title_left) >= 3 and any((title_left in seg or seg in title_left) for seg in segs):
             matched.append(cid)
     return matched if len(matched) == 1 else []
 
@@ -257,7 +350,7 @@ ANCHOR_SEMANTIC_GROUPS: list[set[str]] = [
     {"类", "种", "投诉", "问题", "category", "categories", "type", "types", "theme", "themes", "complaint", "complaints", "issue", "issues"},
     {"张", "海报", "数据表", "表", "poster", "posters", "table", "tables", "sheet", "sheets"},
     {"台", "设备", "传感器", "device", "devices", "unit", "units", "sensor", "sensors"},
-    {"名", "人", "居民", "同学", "访客", "粉丝", "关注者", "用户", "resident", "residents", "student", "students", "user", "users", "tester", "testers", "visitor", "visitors", "follower", "followers", "participant", "participants"},
+    {"名", "人", "居民", "同学", "访客", "粉丝", "关注者", "用户", "resident", "residents", "student", "students", "classmate", "classmates", "user", "users", "tester", "testers", "visitor", "visitors", "follower", "followers", "participant", "participants"},
     {"个", "处", "座", "街区", "佛龛", "缺口", "中心", "sku", "skus", "tract", "tracts", "block", "blocks", "neighborhood", "niche", "niches", "gap", "gaps", "center", "centers"},
     {"单", "订单", "成交", "order", "orders", "deal", "deals"},
     {"美元", "元", "$", "usd", "hk$", "gmv"},
@@ -270,7 +363,15 @@ _CN_NUM_MAP = {"一": "1", "二": "2", "两": "2", "三": "3", "四": "4", "五"
 _EN_NUM_WORDS = {"1": "one", "2": "two", "3": "three", "4": "four", "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine", "10": "ten"}
 
 _LINE_NEGATION_GUARD_RE = re.compile(
-    r"(?:非随机|不作|未做|未曾|不含|没有|无|非|without|no\s+|not\s+|non-?random|did\s+not)",
+    r"(?:非随机|不作|未做|未曾|不含|没有|并无|尚无|均无|无(?:相关|正式|直接|明确|额外|单独|该|此)|非|"
+    r"由主管负责|由教师负责|由馆员负责|由团队负责|"
+    r"without|no\s+|not\s+|non-?random|did\s+not|remained\s+with|"
+    r"handled\s+by\s+(?:the\s+)?(?:supervisor|staff|instructor|team)|staff-led)",
+    re.IGNORECASE,
+)
+
+_LOCAL_EFFECT_NEG_PREFIX_RE = re.compile(
+    r"(?:未验证|未评估|未证实|未测算|未开展|未做|未能|没有|并非|并非用于|did\s+not|without|not\s+verified\s+to|no\s+evidence\s+of)\s*$",
     re.IGNORECASE,
 )
 
@@ -383,6 +484,7 @@ def verify_anti_hallucination(
     source_cards: list[dict],
     all_vault_cards: list[dict] | None = None,
     language: str = "ZH",
+    jd_text: str = "",
 ) -> dict:
     """
     确定性反幻觉 Diff 校验器（0 大模型调用）：
@@ -443,6 +545,7 @@ def verify_anti_hallucination(
     hallucinated_numbers: list[str] = []
     hallucinated_skills: list[str] = []
     hallucinated_claims: list[str] = []
+    jd_exclusive_phrases = _extract_jd_exclusive_action_phrases(jd_text)
 
     # 0. 空正文或异常截断拦截（P0 防线：绝不把空文本判为 0 违规通过！）
     if len(clean_body.strip()) < 80:
@@ -575,6 +678,7 @@ def verify_anti_hallucination(
             ]
             active_neg_bounds = global_neg_boundaries + local_neg_bounds
             clean_ln_low = clean_ln.lower()
+            line_corpus_low = line_corpus.lower()
             for nb in active_neg_bounds:
                 hit_phrase = any(
                     (_term_in_text(fp, clean_ln_low) if re.fullmatch(r"[a-z0-9 /\-]+", fp) else (fp in clean_ln_low))
@@ -584,9 +688,38 @@ def verify_anti_hallucination(
                     msg = f"违背卡片否定边界([{nb['card_id']}] 原卡明确无「{nb['label']}」: {nb['quote']})"
                     if msg not in hallucinated_claims:
                         hallucinated_claims.append(msg)
+
+            # (e) V3.1 无依据定性效果断言拦截（允许真实定性交付物/反馈/用途，仅拦截原卡无依据的效果/收益尾巴！）
+            for eff_pat, _kind in UNGROUNDED_EFFECT_PATTERNS:
+                for em in eff_pat.finditer(clean_ln):
+                    prefix_win = clean_ln[max(0, em.start() - 16): em.start()]
+                    if _LOCAL_EFFECT_NEG_PREFIX_RE.search(prefix_win):
+                        continue
+                    eff_phrase = em.group(0).strip()
+                    eff_core = (em.group(1) or eff_phrase).strip().lower()
+                    if eff_phrase.lower() not in line_corpus_low and eff_core not in line_corpus_low:
+                        msg = f"无依据效果断言(原卡未证实「{eff_phrase}」)"
+                        if msg not in hallucinated_claims:
+                            hallucinated_claims.append(msg)
+
+            # (f) V3.1 JD 独有职责动作反抄拦截（如 JD 写「注明调查局限」，原卡无「局限」却被嫁接到过往经历）
+            for jd_phrase, jd_obj in jd_exclusive_phrases:
+                is_en_p = bool(re.fullmatch(r"[a-z0-9 \-]+", jd_phrase))
+                hit_jd = (_term_in_text(jd_phrase, clean_ln_low) if is_en_p else (jd_phrase in clean_ln))
+                if not hit_jd:
+                    continue
+                pos = clean_ln_low.find(jd_phrase.lower())
+                if pos >= 0 and _LOCAL_EFFECT_NEG_PREFIX_RE.search(clean_ln[max(0, pos - 16): pos]):
+                    continue
+                obj_core = jd_obj[-2:] if (not is_en_p and len(jd_obj) >= 4) else jd_obj
+                if (jd_obj.lower() not in line_corpus_low) and (obj_core.lower() not in line_corpus_low):
+                    msg = f"反抄JD职责动作(原卡无「{jd_phrase}」)"
+                    if msg not in hallucinated_claims:
+                        hallucinated_claims.append(msg)
         else:
             # 个人简介/技能区同样核验全局候选人否定边界（如原库写明 "没有投资研究/没有游戏赛事运营经历"，简介绝不可吹嘘！）
             clean_ln_low = clean_ln.lower()
+            line_corpus_low = line_corpus.lower()
             for nb in global_neg_boundaries:
                 hit_phrase = any(
                     (_term_in_text(fp, clean_ln_low) if re.fullmatch(r"[a-z0-9 /\-]+", fp) else (fp in clean_ln_low))
@@ -596,6 +729,18 @@ def verify_anti_hallucination(
                     msg = f"违背卡片否定边界([{nb['card_id']}] 原卡明确无「{nb['label']}」: {nb['quote']})"
                     if msg not in hallucinated_claims:
                         hallucinated_claims.append(msg)
+            # 简介区同样拦截原库无依据的定性效果断言
+            for eff_pat, _kind in UNGROUNDED_EFFECT_PATTERNS:
+                for em in eff_pat.finditer(clean_ln):
+                    prefix_win = clean_ln[max(0, em.start() - 16): em.start()]
+                    if _LOCAL_EFFECT_NEG_PREFIX_RE.search(prefix_win):
+                        continue
+                    eff_phrase = em.group(0).strip()
+                    eff_core = (em.group(1) or eff_phrase).strip().lower()
+                    if eff_phrase.lower() not in line_corpus_low and eff_core not in line_corpus_low:
+                        msg = f"无依据效果断言(原库未证实「{eff_phrase}」)"
+                        if msg not in hallucinated_claims:
+                            hallucinated_claims.append(msg)
             # 个人简介区同样拦截将“参与运营/协助”的某卡片夸大为“独立运营该业务”
             for own_m in OWNERSHIP_ESCALATION_RE.finditer(clean_ln):
                 window_after = clean_ln[own_m.start(): min(len(clean_ln), own_m.end() + 36)].lower()
@@ -1019,10 +1164,11 @@ def verify_resume_integrity(
     evidence_matrix: list[dict] | None = None,
     all_vault_cards: list[dict] | None = None,
     language: str = "ZH",
+    jd_text: str = "",
 ) -> dict:
     """
-    V3.0 全链路统一完整性硬门控（贯穿 V1 初稿、V2 精修、用户实时编辑与最终 PDF 导出）：
-      - 反幻觉校验（数字归属、正反技能事实、未授权承诺、无依据兴趣/热词、单字级英文一致性、结构化否定边界）
+    V3.1 全链路统一完整性硬门控（贯穿 V1 初稿、V2 精修、用户实时编辑与最终 PDF 导出）：
+      - 反幻觉校验（数字归属、正反技能事实、未授权承诺、无依据兴趣/热词、无依据定性效果断言与反抄JD动作、单字级英文一致性、结构化否定边界）
       - 入选经历卡片 100% 落入经历区校验
       - JD 锁定关键证据锚点（含 deep 与 concise，严格绑定同一事实卡 + 单位语义）校验
     """
@@ -1031,6 +1177,7 @@ def verify_resume_integrity(
         source_cards,
         all_vault_cards=all_vault_cards,
         language=language,
+        jd_text=jd_text,
     ))
     resume_body, _ = _split_resume_and_advisor_notes(resume_md)
     if selected_cards is not None:
@@ -1066,6 +1213,7 @@ def _auto_repair_hard_hallucinations(
     max_rounds: int = 2,
     required_selected_cards: list[dict] | None = None,
     evidence_matrix: list[dict] | None = None,
+    jd_text: str = "",
 ) -> tuple[str, dict, list[dict]]:
     """
     硬幻觉 + 入选经历漏写 + JD 锁定关键证据缺失 自动回炉自愈闭环（Auto-Repair Loop）：
@@ -1134,7 +1282,13 @@ def _auto_repair_hard_hallucinations(
         min_acceptable_len = max(80, int(len(cur_body.strip()) * 0.5))
         if len(cand_body) < min_acceptable_len:
             continue
-        cand_guard = verify_anti_hallucination(cand_body, source_cards, all_vault_cards=all_vault_cards, language=language)
+        cand_guard = verify_anti_hallucination(
+            cand_body,
+            source_cards,
+            all_vault_cards=all_vault_cards,
+            language=language,
+            jd_text=jd_text,
+        )
         cand_missing = _find_missing_selected_cards(cand_body, req_cards) if req_cards else []
         cand_missing_ev = _find_missing_key_evidence(cand_body, evidence_matrix, source_cards)
         cur_score = cur_guard["hallucination_count"] * 10 + len(cur_missing) * 5 + len(cur_missing_ev) * 2
@@ -1289,8 +1443,10 @@ def tailor_resume_md(
    - **按岗位受众翻译表达视角与语义边界红线（拒绝堆砌黑话与失真夸大）**：
      - 面向管培生、产品、运营、市场、商分等非纯研发岗写 AI/数据项目时，**每段经历必须回答“这段证明了候选人适合目标 JD 的哪项核心能力？”**，突出“发现业务痛点 → 方案取舍与推进 → 可验证业务/效率结果”的解决思路，而非罗列技术架构与模型术语；
      - **保高价值结果与业务说服力铁律（宁可少砍高价值细节，也绝不为求短而“失血”）**：为了控制在 1 页纸或缩短句长时，**只删过程铺垫与冗余虚词，绝对不能砍掉最具业务/决策价值的核心结果与本岗锁定事实锚点**（例如总覆盖人数、总成交额、核心盲区数量或基线降幅）；核心 `deep` 经历须把“痛点 → 具体做法 → 业务价值/可验证产出”写扎实，不要过度缩成干瘪的一句话；
-     - **严守职责、模拟、因果、否定边界与方法论边界**：
-       - 严格遵守事实库中所有标有 `[⚠️ 明确否定边界]` 的声明（例如卡片写明“没有英文教程”“未直接向供应商沟通”“非随机对照/不能声称A/B实验”“未做流程文档交付”时，**绝对不可反向扩写或捏造该交付物**！）；
+     - **严守职责、模拟、因果、否定边界、定性结果与 JD 动作边界（V3.1 铁律）**：
+       - **允许并鼓励写真实的定性交付物、已记录反馈与明确用途**：当某张卡片缺少量化数字时，可以并且应该写清楚原卡记载的**真实交付物**（如“整理 1 页中文设备使用说明”）、**真实反馈**（如“老师认可计算口径清晰”“收集访客‘标签字小’反馈并转达馆员”）与**真实用途**（如“主管据此复核报表”）；
+       - **严禁编造原卡没有的定性效果尾巴或反抄 JD 职责动作**：绝不允许在原卡未证实的情况下擅自补写“减少重复答疑 / 提升团队效率 / 供后续课程直接取用 / 剔除无效问卷”等效果断言，也绝不允许把 JD 独有职责动作（如 JD 写了“注明调查局限”而原卡从未提及）嫁接到过往经历中！
+       - 严格遵守事实库中所有标有 `[⚠️ 明确否定边界]` 的声明（例如卡片写明“没有英文教程”“未直接向供应商沟通”“非随机对照/不能声称A/B实验”“未做流程文档交付”时，**绝对不可反向扩写或捏造该交付物**！同时**无需**在简历正文里浪费篇幅反复写“未负责供应商沟通 / 未做第二轮测试”等防御性自贬尾巴，客观陈述真实完成的工作即可）；
        - 原库写“参与/协助/在他人带领下”时绝不可写成“独立运营/全权负责/independently operated”；小组合作项目须写明个人分工（如“负责建模与验证”）；原库写“模拟/测算覆盖”时绝不可写成“实际覆盖/已覆盖”；**严禁混淆不同分析阶段的方法与结论（如原库用随机森林预测租金负担、另用 15 分钟步行圈与 Greedy MCLP 识别社区服务缺口，绝不可写成“用随机森林识别服务缺口”）**；**严禁把 JD 里候选人原库从未实际做过的方法论黑话（如“漏斗拆解”“A/B实验体系”）生搬硬套进个人简介或正文**；量化降幅须交代清晰基线（如“MAE 由 9.132 降至 6.264 个百分点”）。
    - 当前求职类型为 **{"实习生岗位（侧重快速上手、执行靠谱度、实操作品与可迁移潜力）" if job_type == "intern" else "正式全职岗位（侧重业务闭环、量化产出与独立负责深度）"}**。
    - 如果事实库中包含 `exp_00_domain_profile`（用户主动采访补充的行业体验/游戏理解等真实积累），请自然融入「个人简介」或对应模块，增强团队贴合度。
@@ -1352,6 +1508,7 @@ def tailor_resume_md(
         evidence_matrix=evidence_matrix,
         all_vault_cards=eff_vault_cards,
         language=language,
+        jd_text=jd_text,
     )
     repair_stats: list[dict] = []
     if not guardrail["integrity_pass"]:
@@ -1365,6 +1522,7 @@ def tailor_resume_md(
             max_rounds=2,
             required_selected_cards=selected_cards,
             evidence_matrix=evidence_matrix,
+            jd_text=jd_text,
         )
     full_md = f"{body_md.strip()}\n\n{notes_md}".strip() if notes_md else body_md.strip()
     stats = _merge_llm_stats(stats, repair_stats)
@@ -1413,7 +1571,7 @@ def refine_resume_with_critique(
     prompt = f"""你是 MicaCV 零幻觉定向精修引擎。请严格基于下方【用户批准采纳的修订意见】，对【V1 简历正文】进行**唯一 1 轮精准优化**，输出改进后的纯净 Markdown 简历正文（不要输出顾问批注区，不要输出额外解释）。
 
 【绝对反幻觉、锁证据与版式红线 — 防止被毒舌建议逼出造假或误删核心证据！】
-1. **绝不因裁判催促“缺数据”而编造任何事实库里不存在的数字、百分比、用户量或时间！** 如果某条建议希望补充数字但下方【唯一事实库】里没有对应数据，请改为强化痛点、方案取舍与业务迁移逻辑的清晰度，严禁虚构数字！
+1. **绝不因裁判催促“缺数据”而编造任何事实库里不存在的数字、百分比、用户量、时间或无依据效果断言！** 如果某条建议希望补充结果但下方【唯一事实库】里没有量化数据，可以写真实的定性交付物、已记录反馈或用途，严禁擅自追加“减少重复答疑 / 提升效率 / 供后续直接取用 / 剔除无效问卷”或反抄 JD 独有动作（如原卡未提的“注明调查局限”）！
 2. **绝不塞入事实库里不存在或明确声明不会的硬技术栈/工具词，也绝不编造「可提前至某年入职」「可接受提前转正」等事实库未明确授权的入职/学籍承诺！**
 3. **严禁删除任何已入选经历或下方锁定的【硬性必保事实锚点】！** 压缩句长时只删冗余虚词，必须完整保留各经历的核心量化证据锚点与 `[溯源: ...]` 标签。
 4. **严禁破坏简历黄金模块顺序、一页纸上限与防短尾行纪律**：
@@ -1464,6 +1622,7 @@ def refine_resume_with_critique(
         evidence_matrix=evidence_matrix,
         all_vault_cards=all_vault_cards,
         language=language,
+        jd_text=jd_text,
     )
     repair_stats: list[dict] = []
     if not guardrail["integrity_pass"]:
@@ -1477,6 +1636,7 @@ def refine_resume_with_critique(
             max_rounds=2,
             required_selected_cards=req_exp_cards,
             evidence_matrix=evidence_matrix,
+            jd_text=jd_text,
         )
     stats = _merge_llm_stats({k: v for k, v in res.items() if k != "text"}, repair_stats)
     return {

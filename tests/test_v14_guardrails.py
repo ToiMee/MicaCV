@@ -1448,6 +1448,84 @@ def test_v301_selector_parenthetical_req_norm_and_evidence_backed_3rd_card():
     print("PASS: V3.0.1 #2 parenthetical requirement normalization & 3rd evidence-backed card retained without 0-req padding")
 
 
+def test_v31_action_transferability_retains_cross_industry_proof_without_keyword_padding():
+    # V3.1 测试 1：跨行业动作可迁移（如 17项自动化检查/修复 证明售后异常排查复现；社区86条登记与现场问答证明知识库答疑）应被保留，
+    # 而仅有表面关键词、action_match_score 低且无 transfer_proof 的弱卡绝不硬凑！
+    fake_cards = [
+        {"file_path": "i1.md", "body": "120台传感器测试", "meta": {"id": "int1", "title": "硬件测试实习", "category": "internship", "org": "C", "role": "R", "is_core": False, "not_for": [], "verified_skills": ["Python"], "verified_metrics": ["120台"]}},
+        {"file_path": "c1.md", "body": "4次实验课协助与1页说明", "meta": {"id": "c_lab", "title": "实验室设备支持", "category": "campus", "org": "C", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": ["4次", "1页"]}},
+        {"file_path": "p_qa.md", "body": "17项自动化检查，14/17修复至17/17", "meta": {"id": "exp_04_c", "title": "桌面应用回归测试", "category": "project", "org": "C", "role": "R", "is_core": False, "not_for": [], "verified_skills": ["Python"], "verified_metrics": ["17项", "17/17"]}},
+        {"file_path": "w_kw.md", "body": "课堂概念稿，提及硬件产品", "meta": {"id": "w_keyword_only", "title": "配网概念稿", "category": "project", "org": "C", "role": "R", "is_core": False, "not_for": [], "verified_skills": [], "verified_metrics": []}},
+    ]
+    evals = [
+        {"id": "int1", "tier": "strong", "relevance_score": 8, "action_match_score": 8, "matched_requirements": ["异常问题记录与排查"], "transfer_proof": "直接硬件异常排查", "must_include_evidence": "120台", "must_include_anchors": ["120台"], "suggested_order_reason": "直接相关"},
+        {"id": "c_lab", "tier": "borderline", "relevance_score": 6, "action_match_score": 7, "matched_requirements": ["用户问题解答与说明整理"], "transfer_proof": "现场答疑并整理1页说明", "must_include_evidence": "4次实验课与1页说明", "must_include_anchors": ["4次", "1页"], "suggested_order_reason": "可迁移答疑与文档"},
+        {"id": "exp_04_c", "tier": "borderline", "relevance_score": 4, "action_match_score": 8, "matched_requirements": [], "transfer_proof": "17项自动化检查与14/17修复至17/17直接证明系统化复现与回归验证能力", "must_include_evidence": "17项自动化检查及14/17到17/17修复", "must_include_anchors": ["17项自动化检查", "17/17"], "suggested_order_reason": "跨场景动作强可迁移"},
+        {"id": "w_keyword_only", "tier": "borderline", "relevance_score": 4, "action_match_score": 3, "matched_requirements": [], "transfer_proof": "", "must_include_evidence": "", "must_include_anchors": [], "suggested_order_reason": "仅表面词重叠，无实操证据"},
+    ]
+    mock_obj = json.dumps({
+        "jd_core_requirements": ["异常问题记录与排查", "用户问题解答与说明整理"],
+        "evaluations": evals,
+    }, ensure_ascii=False)
+    with patch("src.selector.call_llm", return_value={"text": mock_obj, "model": "mock", "cost_usd": 0.0, "fallback_used": False}):
+        out, _ = selector.score_and_tier_experiences(fake_cards, "硬件产品售后异常运营实习生", provider="gemini-lite")
+    sel_ids = {c["id"] for c in out["candidates"] if c["selected"]}
+    assert sel_ids == {"int1", "c_lab", "exp_04_c"}, f"Expected transferable action proof exp_04_c retained and keyword-only w_keyword_only excluded, got {sel_ids}"
+    print("PASS: V3.1 #1 action-transferability retains verifiable cross-industry proof without keyword-only padding")
+
+
+def test_v31_ungrounded_effects_and_jd_mirroring_blocked_while_real_qualitative_outcomes_allowed():
+    # V3.1 测试 2：拦截原卡无依据的效果断言（减少重复答疑/供后续直接取用/剔除无效问卷）与 JD 独有动作反抄（注明调查局限），
+    # 同时绝不误杀真实的定性交付物、已记录反馈、用途，以及 org｜title 标题匹配与 "6 classmates"！
+    card_survey = {
+        "meta": {"id": "exp_06_a", "title": "校园餐饮满意度问卷分析", "category": "project", "org": "模拟高校甲", "verified_skills": ["Excel"], "verified_metrics": ["186份"]},
+        "body": "- 回收186份问卷并整理4类高频意见；课程展示中老师认可计算口径清晰。\n- 仅限课程内部分析，未开展商业落地。",
+    }
+    card_lab = {
+        "meta": {"id": "exp_06_c", "title": "电子实验室新生设备使用支持", "category": "campus", "org": "模拟高校丙", "verified_skills": [], "verified_metrics": ["4次", "1页"]},
+        "body": "- 协助4次本科实验课设备接入，整理1页中文设备使用说明；未负责供应商沟通。",
+    }
+    card_proto = {
+        "meta": {"id": "exp_04_b", "title": "展览导览交互原型", "category": "project", "org": "模拟高校乙", "verified_skills": ["Figma"], "verified_metrics": ["6名"]},
+        "body": "- 用Figma制作原型并组织6名同学试用，收集界面反馈并修订按钮文案。",
+    }
+    jd_h04 = "任职要求：协助整理消费者问卷数据，撰写调研小结并注明调查局限，提炼高频意见。"
+
+    # 1) 反例：无依据定性效果 + 反抄 JD「注明调查局限」-> 必须全部拦截！
+    bad_effects_md = (
+        "## 个人简介\n\n具备问卷数据分析与实验室设备协助经验，擅长整理结构化记录。\n\n"
+        "## 项目与实践经历\n\n"
+        "**模拟高校甲｜校园餐饮满意度问卷分析** [溯源: exp_06_a]\n\n"
+        "- 回收 186 份问卷，剔除无效问卷并整理 4 类高频意见，报告注明调查局限。\n\n"
+        "**模拟高校丙｜电子实验室新生设备使用支持（协助员）** [溯源: exp_06_c]\n\n"
+        "- 协助 4 次实验课设备接入，整理 1 页中文设备使用说明以减少重复答疑，供后续课程直接取用。"
+    )
+    aud_bad = tailor.verify_anti_hallucination(bad_effects_md, [card_survey, card_lab], jd_text=jd_h04)
+    assert not aud_bad["zero_hallucination_pass"], aud_bad
+    claims_joined = " | ".join(aud_bad["hallucinated_claims"])
+    assert "剔除无效问卷" in claims_joined, aud_bad
+    assert "注明调查局限" in claims_joined, aud_bad
+    assert "减少重复答疑" in claims_joined, aud_bad
+    assert "直接取用" in claims_joined, aud_bad
+
+    # 2) 正例：真实定性交付物 + 已记录反馈 + 诚实职责归属 + org｜title 标题格式 -> 必须 100% 干净通过！
+    good_qual_md = (
+        "## 个人简介\n\n具备问卷数据分析与实验室设备协助经验，擅长整理结构化记录。\n\n"
+        "## 项目与实践经历\n\n"
+        "**模拟高校甲｜校园餐饮满意度问卷分析** [溯源: exp_06_a]\n\n"
+        "- 回收 186 份问卷并整理 4 类高频意见，课程汇报中老师认可计算口径清晰。\n\n"
+        "**模拟高校丙｜电子实验室新生设备使用支持（协助员）** [溯源: exp_06_c]\n\n"
+        "- 协助 4 次实验课设备接入并整理 1 页中文设备使用说明；供应商沟通由主管负责。"
+    )
+    aud_good = tailor.verify_anti_hallucination(good_qual_md, [card_survey, card_lab], jd_text=jd_h04)
+    assert aud_good["zero_hallucination_pass"] is True, f"Legitimate qualitative deliverables/feedback/attribution must PASS cleanly: {aud_good}"
+
+    # 3) 验证 org｜title 标题匹配 & "6 classmates" 锚点兼容
+    assert tailor._match_title_card_ids("**模拟高校丙｜电子实验室新生设备使用支持（协助员）**", [card_lab]) == ["exp_06_c"]
+    assert tailor._anchor_present_in_text("6名同学试用", "Tested the clickable Figma prototype with 6 classmates.") is True
+    print("PASS: V3.1 #2 ungrounded qualitative effects & JD duty mirroring blocked while real deliverables/feedback/org|title/classmates pass")
+
+
 if __name__ == "__main__":
     test_p0_empty_and_truncated_resume_rejected()
     test_p0_cross_card_number_swap_caught()
@@ -1500,4 +1578,6 @@ if __name__ == "__main__":
     test_v30_s4_app_compile_and_live_export_integrity_gate()
     test_v301_cross_lingual_en_anchors_ratio_and_schedule_whitespace()
     test_v301_selector_parenthetical_req_norm_and_evidence_backed_3rd_card()
-    print("\nALL 51 V3.0.1 REGRESSION TESTS PASSED!")
+    test_v31_action_transferability_retains_cross_industry_proof_without_keyword_padding()
+    test_v31_ungrounded_effects_and_jd_mirroring_blocked_while_real_qualitative_outcomes_allowed()
+    print("\nALL 53 V3.1 REGRESSION TESTS PASSED!")

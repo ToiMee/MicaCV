@@ -2232,6 +2232,7 @@ if st.session_state["view_mode"] == "agent":
                     evidence_matrix=_live_ev_matrix,
                     all_vault_cards=list(cards) + _live_interest_cards + _live_ephemeral_cards,
                     language=lang,
+                    jd_text=st.session_state.get("jd_text", ""),
                 )
                 _export_locked = not _live_audit["integrity_pass"]
                 _override_export = False

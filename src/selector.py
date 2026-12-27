@@ -108,9 +108,13 @@ def score_and_tier_experiences(
 
 【极其重要的防误选与证据映射原则】
 1. **先拆 JD 核心要求（3–5 条）**：提炼该岗位最核心的 3–5 项胜任力/业务要求（如“竞品研究与定价策略”“用户/交易数据分析与异常识别”“内容选题与社媒增长”），不要写空泛口号。
-2. **识破表面关键词伪相关，同时绝不歧视有实证的校园/志愿实践**：
-   - 若某条经历只是标题沾了“AI/数据/问卷”字眼但实质上是无实质产出的会务打杂，判为 `skip`；
-   - **反之，若某条 `campus` / 志愿 / 实验课 / 开放日经历提供了目标 JD 明确要求的唯一直接证据（如现场活动协助、访客反馈记录、操作说明书、实验设备支持），绝不可因它是校园/志愿经历就随意压低或判 `skip`，必须如实标出它命中的 `matched_requirements`、`must_include_evidence` 与 `must_include_anchors`！**
+2. **严格区分「表面关键词伪相关」与「真实动作/能力可迁移」（绝不靠关键词硬凑，也不因跨行误杀强证据）**：
+   - **表面关键词伪相关 → 判 `skip`**：若某条经历只是标题沾了“AI/数据/问卷/活动”字眼，但实质上是无实质方法与产出的会务打杂/社团器材清点，一律判 `skip`；
+   - **真实动作/能力可迁移 → 必须识别并标出 `transfer_proof`**：对于跨行业或 `campus` / 志愿 / 个人项目，不要只看行业名词是否一致，而要判断**该经历的具体动作与产出是否真实证明了 JD 所需的核心胜任力**！例如：
+     - 编写 17 项软件自动化检查并完成 14/17→17/17 缺陷修复复现 → 真实证明了「缺陷复现、异常记录与回归验证」能力（可强迁移至售后异常与商品缺陷记录岗）；
+     - 社区活动用粤语解释规则、现场问答并核对 86 条登记记录 → 真实证明了「高频用户问答、信息核对与异常反馈」能力（可强迁移至知识库与服务支持岗）；
+     - 实验课协助排查故障并整理 1 页操作说明、或文化馆开放日收集访客反馈转达馆员 → 真实证明了「一线问题记录、用户反馈传递与操作文档整理」能力！
+   - 只要经历具备上述**有具体动作与产出支撑的可迁移证明**，必须如实给高 `action_match_score`（≥6–8）、将其填入对应 `matched_requirements`，并填写 1 句 `transfer_proof`（卡片具体动作 → 证明的岗位能力）、`must_include_evidence` 与 `must_include_anchors`；若无真实能力证明，`transfer_proof` 留空 `""`、`matched_requirements` 留空 `[]`。
 3. **正式实习单独看重职场迁移能力**：对于 `category == "internship"` 的正式实习经历，即使行业不完全垂直，也应客观评估其可迁移能力（如执行靠谱度、跨团队沟通、活动落地、结构化数据/文档整理），并在 `suggested_order_reason` 中点明可向目标岗迁移的能力点。
 4. **商业/管培/运营/市场/产品岗优先「真实业务与市场闭环」**：若目标 JD 属于管培生、商业分析、运营、市场或产品方向，当候选人同时拥有「具备真实成交/用户增长/独立交付的产品或商业实践（如跨境电商店铺、自媒体账号增长、开源产品）」与「纯学术/纯科研课程实验」时，应优先把具备真实市场与用户反馈闭环的实践排在纯科研课程实验之前！
 5. **尊重 `is_core: true` 标记**：用户标为 `is_core: true` 的核心经历，在相关性合理的前提下应优先给高权重并解释如何排在前面。
@@ -127,9 +131,10 @@ def score_and_tier_experiences(
     {{
       "id": "卡片id",
       "tier": "strong | borderline | skip",
-      "relevance_score": 0到10的整数,
-      "action_match_score": 0到10的整数,
-      "matched_requirements": ["该经历能直接证明的 JD 核心能力要求（从上面列表选取）"],
+      "relevance_score": 0到10的整数（行业/场景直接相关度）,
+      "action_match_score": 0到10的整数（具体动作与交付物对JD核心能力的真实证明度，跨行业但动作强迁移时可给6-9分，切忌仅按表面关键词打分）,
+      "matched_requirements": ["该经历能直接或通过动作迁移真实证明的 JD 核心能力要求（从上面列表选取，无真实证据则留空[]）"],
+      "transfer_proof": "1句极简证据链（卡片具体动作/产出 → 证明的JD核心能力；若无真实迁移证明则留空字符串）",
       "must_include_evidence": "1句来自该卡片真实事实的必写硬核证据（若 skip 可留空）",
       "must_include_anchors": ["仅1-2个来自卡片原文、本岗绝不可删的关键数字或核心事实锚点，如 25.1万 / 58单 / 6个佛龛；若非本岗关键可留空数组"],
       "suggested_order_reason": "简明1句话理由（写清证明了哪项JD能力；若borderline/skip写为何不建议优先放）"
@@ -194,6 +199,7 @@ def score_and_tier_experiences(
         rel_score = float(ev.get("relevance_score", 5))
         act_score = float(ev.get("action_match_score", 5))
         matched_reqs = [str(r).strip() for r in (ev.get("matched_requirements") or []) if str(r).strip()]
+        transfer_proof = str(ev.get("transfer_proof") or "").strip()
         must_ev = str(ev.get("must_include_evidence") or "").strip()
         must_anchors = [str(a).strip() for a in (ev.get("must_include_anchors") or []) if str(a).strip()][:2]
         is_core = bool(m.get("is_core", False))
@@ -217,6 +223,7 @@ def score_and_tier_experiences(
             "action_match_score": act_score,
             "effective_score": effective_score,
             "matched_requirements": matched_reqs,
+            "transfer_proof": transfer_proof,
             "must_include_evidence": must_ev,
             "must_include_anchors": must_anchors,
             "reason": reason,
@@ -248,7 +255,12 @@ def score_and_tier_experiences(
         if x.get("tier") == "skip" or "[命中已记住偏好" in x["reason"]:
             return False
         if x["category"] == "campus" and x.get("tier") != "strong":
-            if (not x.get("matched_requirements")) and x.get("relevance_score", 0) < 5:
+            has_strong_transfer = (
+                x.get("action_match_score", 0) >= 7
+                and bool(x.get("transfer_proof"))
+                and bool(x.get("must_include_evidence"))
+            )
+            if (not x.get("matched_requirements")) and x.get("relevance_score", 0) < 5 and not has_strong_transfer:
                 return False
         return True
 
@@ -338,16 +350,24 @@ def score_and_tier_experiences(
             break
         _select_card(it["id"])
 
-    # Pass 3b: 若已选不足 4 段，继续纳入**确有真实 JD 需求命中 (`matched_requirements` 非空) 且相关性 >= 5.5** 的有效证据卡（如实验室文档/开放日活动证据），绝不塞入 0 命中需求的凑数卡！
+    # Pass 3b (V3.1): 若已选不足 4 段，纳入具备真实 JD 能力证明（matched_requirements 非空且 max(行业分, 动作迁移分)>=5.5，
+    # 或高动作迁移证明 action_match_score>=7 且有明确 transfer_proof + must_include_evidence）的卡片；
+    # 严守红线：0 需求命中且无高动作迁移证明的低分卡片绝不硬凑！
     if len(picked_ids) < 4:
         evidence_backed_pool = sorted(
             [
                 it for it in eligible_pool
                 if it["id"] not in picked_ids
-                and bool(it.get("matched_requirements"))
-                and it.get("relevance_score", 0) >= 5.5
+                and (
+                    (bool(it.get("matched_requirements")) and max(it.get("relevance_score", 0), it.get("action_match_score", 0)) >= 5.5)
+                    or (
+                        it.get("action_match_score", 0) >= 7
+                        and bool(it.get("transfer_proof"))
+                        and bool(it.get("must_include_evidence"))
+                    )
+                )
             ],
-            key=lambda x: -x["effective_score"],
+            key=lambda x: (-x["action_match_score"], -x["effective_score"]),
         )
         for it in evidence_backed_pool:
             if len(picked_ids) >= 4:
